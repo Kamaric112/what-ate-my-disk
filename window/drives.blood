@@ -1,0 +1,44 @@
+/// Finding the PC's built-in drives and how full they are.
+namespace diskwindow
+
+const FIXED_DRIVE: u32 = 3
+
+shareable extern service WinDrives {
+    fn mask() -> u32 = "GetLogicalDrives"
+    fn kind(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn space(@ptr root: [u16], mut mine: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn volume(@ptr root: [u16], @ptr mut name: [u16], size: u32, mut serial: u32, mut longest: u32, mut flags: u32, @ptr system: Option<[u16]>, system_size: u32) -> i32 = "GetVolumeInformationW"
+}
+
+/// Every built-in drive, by letter. USB sticks, network drives and discs are left out.
+fn find_drives() -> Vec<Drive> needs { WinDrives } {
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mask = WinDrives.mask()
+    let out: Vec<Drive> = []
+    for i in 0..26u64 {
+        if (mask >> i.to_u32()) & 1 == 0 { continue }
+        let root = "${letters[i..i + 1]}:\\"
+        let wide = std.sys.utf8_to_utf16_nul(root)
+        if WinDrives.kind(wide) != FIXED_DRIVE { continue }
+        let d = Drive { root }
+        measure(mut d)
+        let name: [u16; 261] = [0; 261]
+        let (serial, longest, flags): (u32, u32, u32) = (0, 0, 0)
+        if WinDrives.volume(wide, mut name, 261, mut serial, mut longest, mut flags, .None, 0) != 0 {
+            let n: u64 = 0
+            while n < 261 && name[n] != 0 { n += 1 }
+            d.label = std.utf16.utf16_to_utf8_lossy(name[0..n])
+        }
+        out.push(d)
+    }
+    out
+}
+
+/// Updates how full `d` is.
+fn measure(mut d: Drive) needs { WinDrives } {
+    let (mine, total, free): (u64, u64, u64) = (0, 0, 0)
+    if WinDrives.space(std.sys.utf8_to_utf16_nul(d.root), mut mine, mut total, mut free) != 0 {
+        d.total = total
+        d.used = total - free
+    }
+}

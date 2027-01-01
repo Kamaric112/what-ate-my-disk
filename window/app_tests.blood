@@ -1,0 +1,231 @@
+namespace diskwindow
+
+fn two_drives() -> App { App.start([Drive { root: "/c/", total: 100, used: 60 }, Drive { root: "/d/", total: 100, used: 95 }]) }
+
+/// Does all waiting jobs in order, the way the background thread does.
+fn settle(mut a: App) needs { diskdiff.Folders, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    while a.jobs.len() > 0 {
+        let turn = std.sync.Atomic.new(a.turn)
+        let jobs = move a.jobs
+        a.jobs = []
+        for j in jobs { run_job(j, turn) { move n => a.hear(move n) } }
+    }
+}
+
+fn write_mb(path: str, mb: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.filled(mb * diskdiff.MB, 0)
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(msg)
+    move cmds
+}
+
+test "all drives are scanned, and the next scan shows what changed" {
+    provide { std.sys.MemFs, diskdiff.PlainFolders, std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/c/games")?
+        std.sys.Fs.make_dir_all("/d/video")?
+        write_mb("/c/games/a", 1)?
+        write_mb("/d/video/b", 30)?
+        let a = two_drives()
+        assert a.opening()
+        settle(mut a)
+        assert !a.opening() && a.view == 1
+        assert a.drives[0].report.scanned == ""
+
+        a.update(.ScanAll)
+        assert a.scanning()
+        settle(mut a)
+        assert !a.scanning()
+        assert a.drives[0].report.scanned != "" && a.drives[1].report.scanned != ""
+        assert a.drives[0].report.since == ""
+
+        write_mb("/c/games/a", 21)?
+        std.sys.Fs.remove("/d/video/b")?
+        std.sys.Clock.sleep(std.time.millis(5))
+        a.update(.View(0))
+        a.update(.ScanAll)
+        settle(mut a)
+        assert a.lines.len() == 2
+        assert a.lines[0].name == "video" && a.lines[0].place == "/d/"
+        assert a.lines[0].bytes == -30 * 1_048_576
+        assert a.lines[1].name == "games" && a.lines[1].bytes == 20 * 1_048_576
+        assert total_change(a) == -10 * 1_048_576
+
+        a.update(.Pick(0))
+        assert a.lines.len() == 1 && a.lines[0].name == "games"
+        a.update(.Open(0))
+        assert a.open == .Some("/c/games")
+        a.update(.All)
+        assert a.lines.len() == 2
+
+        // A new window shows the same comparison without scanning again.
+        let b = two_drives()
+        settle(mut b)
+        assert b.view == 0
+        assert b.lines == a.lines
+    }
+}
+
+test "stopping saves nothing, and late news from a stopped scan is ignored" {
+    provide { std.sys.MemFs, diskdiff.PlainFolders, std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/c/x")?
+        let a = two_drives()
+        settle(mut a)
+        a.update(.ScanAll)
+        a.update(.Stop)
+        assert !a.scanning()
+        a.hear(News { drive: 0, turn: 0, what: .Reading(50) })
+        assert a.drives[0].phase == .Idle
+        settle(mut a)
+        assert diskdiff.saved("/c/")?.len() == 0
+        a.update(.Scan(0))
+        settle(mut a)
+        assert diskdiff.saved("/c/")?.len() == 1
+    }
+}
+
+test "a drive that cannot be read is reported and not saved" {
+    provide { std.sys.MemFs, diskdiff.PlainFolders, std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Test } {
+        let a = two_drives()
+        settle(mut a)
+        a.update(.Scan(1))
+        settle(mut a)
+        assert a.drives[1].report.error != "" && trouble(a) != ""
+        assert diskdiff.saved("/d/")?.len() == 0
+    }
+}
+
+test "a damaged saved scan is reported, and the next scan starts fresh" {
+    provide { std.sys.MemFs, diskdiff.PlainFolders, std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/c/x")?
+        let s = diskdiff.save("/c/", diskdiff.Scan { nodes: [diskdiff.Node { path: "", own: 1, files: 1, state: .Ok }] })?
+        std.sys.write_text(s.path, "junk")?
+        std.sys.Clock.sleep(std.time.millis(5))
+        let a = two_drives()
+        settle(mut a)
+        assert a.drives[0].report.error != ""
+        a.update(.Scan(0))
+        settle(mut a)
+        assert a.drives[0].report.scanned != ""
+        a.update(.Scan(0))
+        settle(mut a)
+        assert a.drives[0].report.error == "" && a.drives[0].report.since != ""
+    }
+}
+
+test "a deleted folder opens the place it was in" {
+    let a = two_drives()
+    a.drives[0].report.changes.push(diskdiff.Row { path: "games\\old", bytes: -50, change: .Gone })
+    a.refresh()
+    a.update(.Open(0))
+    assert a.open == .Some("/c/games")
+}
+
+test "arrows walk from all drives down to the last one and back" {
+    let a = two_drives()
+    a.update(.Back)
+    assert a.picked is .None
+    a.update(.Next)
+    a.update(.Next)
+    a.update(.Next)
+    assert a.picked == .Some(1)
+    a.update(.Back)
+    a.update(.Back)
+    assert a.picked is .None
+}
+
+test "long names keep whole letters" {
+    assert shorten("short", 70) == "short"
+    let s = shorten("ééééééééééééééé", 11)
+    assert s.len() <= 14 && s.contains("…")
+}
+
+test "clicks and keys reach the right thing" {
+    let w = ui.Scene.open<Msg>(1024, 1000.0, 680.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let a = two_drives()
+    for i in 0..2u64 { a.drives[i].phase = .Idle }
+    a.jobs.clear()
+    a.drives[1].report.big.push(diskdiff.Row { path: "games", bytes: 50, change: .Grew })
+    let _ = w.step_with(a, mut sh, text, draw)
+    let root = ui.key("root")
+    w.input_with(mut a, .Activate { id: root.child("tray").child("side").index(1) }, draw, on)
+    assert a.picked == .Some(1)
+    w.input_with(mut a, .Activate { id: root.child("band").child("switch").child("items").child("big") }, draw, on)
+    assert a.view == 1 && a.lines.len() == 1
+    let _ = w.step_with(a, mut sh, text, draw)
+    // The new list fades in, and takes clicks once it can be seen.
+    for i in 1..20u64 {
+        w.input_with(mut a, .Tick { now_ns: i * 16_000_000 }, draw, on)
+        let _ = w.step_with(a, mut sh, text, draw)
+    }
+    w.input_with(mut a, .Activate { id: root.child("tray").child("pane").child("list-1-2").index(0) }, draw, on)
+    assert a.open == .Some("/d/games")
+    a.drives[1].report.scanned = "1 Jan, 18:05"
+    let _ = w.step_with(a, mut sh, text, draw)
+    w.input_with(mut a, .Key { key: .Char { ch: 99 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert a.copies == 1 && a.copy is .Some(_)
+    w.input_with(mut a, .Activate { id: root.child("band").child("right").child("scan") }, draw, on)
+    assert a.scanning() && a.jobs.len() == 2
+}
+
+test "the copied text covers the drives on screen and nothing else" {
+    provide { std.sys.MemFs, diskdiff.PlainFolders, std.tasks.PoolTasks, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/c/games")?
+        std.sys.Fs.make_dir_all("/d/video")?
+        write_mb("/c/games/a", 1)?
+        write_mb("/d/video/b", 30)?
+        let a = two_drives()
+        settle(mut a)
+        a.update(.Copy)
+        assert !a.can_copy() && a.copy is .None
+        a.update(.ScanAll)
+        settle(mut a)
+        write_mb("/c/games/a", 21)?
+        std.sys.Clock.sleep(std.time.millis(5))
+        a.update(.ScanAll)
+        settle(mut a)
+
+        a.update(.Copy)
+        let all = a.copy.clone() ?? ""
+        assert all.contains("+20.0 MB `/c/games`") && all.contains("## Drive /d/")
+        assert all.contains("found 30.0 MB in files") && all.contains("None of 1 GB or more.")
+        assert all.contains("Ask me before you delete")
+        a.update(.Pick(1))
+        a.update(.Copy)
+        let one = a.copy.clone() ?? ""
+        assert !one.contains("/c/games") && one.contains("+0 B in total.")
+        // The files it points to are really there.
+        assert one.contains(a.drives[1].report.file) && std.sys.Fs.read_text(a.drives[1].report.file)?.contains("video")
+        assert one.contains(a.drives[1].report.since_file) && a.drives[1].report.since_file != a.drives[1].report.file
+    }
+}
+
+test "long lists are cut short and say so, and locked folders are named" {
+    let a = two_drives()
+    a.update(.Pick(0))
+    a.drives[0].report.scanned = "1 Jan, 18:05"
+    for i in 0..43u64 { a.drives[0].report.big.push(diskdiff.Row { path: "f$i", bytes: 50, change: .Grew }) }
+    a.drives[0].report.locked.push("secret")
+    let s = a.brief()
+    assert s.contains("`/c/f39`") && !s.contains("`/c/f40`") && s.contains("- and 3 more")
+    assert s.contains("- `/c/secret`")
+    a.drives[0].root = "C:\\"
+    a.drives[0].report.file = "C:\\Local/diskdiff/c.scan"
+    assert a.brief().contains("`C:\\Local\\diskdiff\\c.scan`")
+}
+
+test "only the newest copy's timer clears its note" {
+    let a = two_drives()
+    a.drives[0].report.scanned = "1 Jan, 18:05"
+    a.update(.Copy)
+    a.copy_note = "Copied"
+    a.update(.Copy)
+    a.update(.CopyShown(1))
+    assert a.copy_note == "Copied"
+    a.update(.CopyShown(2))
+    assert a.copy_note == ""
+}

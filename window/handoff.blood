@@ -1,0 +1,77 @@
+/// The text copied for a coding agent: what is on screen, and where to find the rest.
+/// The app only finds things. Acting on them is left to the person and their agent.
+namespace diskwindow
+
+/// Lines in each list of each drive.
+const MAX_LISTED: u64 = 40
+
+const ASK: str = "Made by \"What ate my disk?\", which only measures folders. Help me dig into this: what these folders are, why they are this big or changed, and what could safely be freed.\n\nOnly look for now. Ask me before you delete, move or change anything.\n"
+
+const NOTES: str = "## How to read this\n\n- Sizes in a list never overlap. A folder's size leaves out any subfolder that has its own line.\n- Changes under 10 MB and folders under 1 GB are counted in the folder above them.\n- A file with several hard links is counted once, in the first folder found. Sparse, compressed and cloud-only files count as the space they really take.\n- 1 GB here is 1024 MB, like in Explorer.\n- The scan files are text with every folder on a line of its own: bytes directly in it, number of files directly in it, state (0 read, 1 partly read, 2 not readable), and path from the top of the drive, separated by tabs.\n- In WSL, `C:\\` is `/mnt/c/`.\n"
+
+/// Whether a drive on screen has a scan to tell about.
+pub fn App.can_copy(a: App) -> bool {
+    for i in 0..a.drives.len() {
+        if a.shows(i) && a.drives[i].report.scanned != "" { return true }
+    }
+    false
+}
+
+/// Everything known about the drives on screen, as Markdown.
+pub fn App.brief(a: App) -> str {
+    let out = "# What is using my disk space\n\n$ASK\n"
+    for i in 0..a.drives.len() {
+        if a.shows(i) { add_drive(mut out, a.drives[i]) }
+    }
+    out.push(NOTES)
+    out
+}
+
+fn add_drive(mut out: str, d: Drive) {
+    let r = d.report
+    out.push("## Drive ${d.root}${if d.label == "" { "" } else { " (${d.label})" }}\n\n")
+    out.push("- ${diskdiff.show_size(d.used)} used of ${diskdiff.show_size(d.total)}, ${diskdiff.show_size(d.total - d.used)} free\n")
+    if r.scanned == "" {
+        out.push("- Not scanned yet\n\n")
+        return
+    }
+    out.push("- Scanned ${r.scanned}: found ${diskdiff.show_size(r.counted)} in files\n")
+    if d.used > r.counted { out.push("- Not accounted for: ${diskdiff.show_size(d.used - r.counted)} (locked folders and space Windows uses itself)\n") }
+    out.push("- Scan file: `${tidy(d, r.file)}`\n")
+    if r.since != "" { out.push("- Compared with the scan from ${r.since}: `${tidy(d, r.since_file)}`\n") }
+
+    out.push("\n### What changed\n\n")
+    if r.since == "" {
+        out.push("No earlier scan to compare with yet.\n")
+    } else {
+        out.push("${diskdiff.signed(r.change)} in total.\n")
+        if r.changes.len() > 0 { out.push("\n") }
+        for i in 0..listed(r.changes.len()) {
+            let c = r.changes[i]
+            let note = match c.change { .New => " (new)", .Gone => " (deleted)", _ => "" }
+            out.push("- ${diskdiff.signed(c.bytes)} `${d.root}${c.path}`$note\n")
+        }
+        add_rest(mut out, r.changes.len())
+    }
+
+    out.push("\n### Biggest folders\n\n")
+    if r.big.len() == 0 { out.push("None of 1 GB or more.\n") }
+    for i in 0..listed(r.big.len()) { out.push("- ${diskdiff.show_size(r.big[i].bytes.to_u64())} `${d.root}${r.big[i].path}`\n") }
+    add_rest(mut out, r.big.len())
+
+    if r.locked.len() > 0 {
+        out.push("\n### Folders that could not be fully read\n\n")
+        for i in 0..listed(r.locked.len()) { out.push("- `${d.root}${r.locked[i]}`\n") }
+        add_rest(mut out, r.locked.len())
+    }
+    out.push("\n")
+}
+
+fn listed(count: u64) -> u64 { if count < MAX_LISTED { count } else { MAX_LISTED } }
+
+fn add_rest(mut out: str, count: u64) {
+    if count > MAX_LISTED { out.push("- and ${count - MAX_LISTED} more\n") }
+}
+
+/// A saved file's path with one kind of slash, the kind its drive uses.
+fn tidy(d: Drive, path: str) -> str { if d.root.ends_with("\\") { path.replace("/", "\\") } else { path.clone() } }

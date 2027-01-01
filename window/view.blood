@@ -1,0 +1,327 @@
+/// Drawing the window. The look follows Anomaly's own Blood apps: one tray on a dark canvas, one-line
+/// rows, greys everywhere, and colour only where it says something. Everything that moves does it in
+/// at most a fifth of a second, and nothing pushes its neighbours around.
+namespace diskwindow
+
+const CANVAS: u32 = 0x090909
+const TRAY: u32 = 0x161616
+const EDGE: u32 = 0x262626
+const WELL: u32 = 0x060606
+const LIFT: u32 = 0x303030
+const HOVER: u32 = 0x202020
+const KEY: u32 = 0x2f2f2f
+const KEY_EDGE: u32 = 0x444444
+const KEY_HOVER: u32 = 0x383838
+const PRIMARY: u32 = 0x434343
+const PRIMARY_HOVER: u32 = 0x4d4d4d
+const TEXT: u32 = 0xf3f3f3
+const MUTED: u32 = 0xb7b7b7
+const FAINT: u32 = 0xa4a4a4
+const GROOVE: u32 = 0x2b2b2b
+const FILL: u32 = 0x6f6f6f
+const BUSY: u32 = 0xa2bcff
+const GREW: u32 = 0xfb9890
+const SHRANK: u32 = 0x8fd6a3
+/// Drive letters' tiles, in turn.
+const TILES: [u32; 6] = [0x3f74c8, 0x7a6bc9, 0xb8603a, 0x2f8a63, 0xb3547f, 0x8a7a2e]
+
+const SIDE_W: f32 = 236.0
+const DRIVE_H: f32 = 58.0
+const ROW_H: f32 = 36.0
+const METER_W: f32 = 212.0
+const BAR_W: f32 = 84.0
+const SEG_W: f32 = 132.0
+
+fn rgb(hex: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(hex, 1.0)) }
+fn swift() -> ui.Transition { .Curve(motion.SWIFT.enter) }
+fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+fn words(mut v: ui.View<Msg>, pt: f32, face: u8, color: u32) -> ui.StyleId { v.style(ui.Style { font: font(pt, face), color: rgb(color) }) }
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let canvas = v.style(ui.Style { bg: rgb(CANVAS), pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 } })
+    let tray = v.style(ui.Style { bg: rgb(TRAY), border_w: 1.0, border: rgb(EDGE), radius: 12.0, clip_children: true })
+    let line = v.style(ui.Style { bg: rgb(EDGE) })
+    v.col("root", ui.Box { h: .Fill, style: canvas }) { mut v =>
+        band(a, mut v)
+        v.row("tray", ui.Box { h: .Fill, style: tray }) { mut v =>
+            side(a, mut v)
+            v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line })
+            pane(a, mut v)
+        }
+    }
+    keys(a, mut v)
+}
+
+/// Arrows move, F5 scans, Escape stops, Ctrl+C copies.
+fn keys(a: App, mut v: ui.View<Msg>) {
+    v.key(.Up, ui.Mods {}, .Back)
+    v.key(.Down, ui.Mods {}, .Next)
+    v.key(.Left, ui.Mods {}, .View(0))
+    v.key(.Right, ui.Mods {}, .View(1))
+    // `cmd` is the Ctrl key on Windows.
+    v.key(.Char { ch: 99 }, ui.Mods { cmd: true }, .Copy)
+    if a.scanning() { v.key(.Escape, ui.Mods {}, .Stop) } else { v.key(.F { n: 5 }, ui.Mods {}, .ScanAll) }
+}
+
+/// The row over the tray: the name, the two lists to choose from, and the one thing to do.
+fn band(a: App, mut v: ui.View<Msg>) {
+    let title = words(mut v, 14.0, ui.FACE_SEMIBOLD, TEXT)
+    v.row("band", ui.Box { h: .Fixed { pt: 50.0 }, align: .Center }) { mut v =>
+        v.row("left", ui.Box { pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("title", "What ate my disk?", title) }
+        switcher(a, mut v)
+        v.row("right", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            if a.scanning() {
+                key(mut v, "stop", "Stop", false, .Stop)
+            } else {
+                if a.picked is .Some(i) { key(mut v, "scan_one", "Scan ${letter(a.drives[i])}:", false, .Scan(i)) }
+                key(mut v, "scan", "Scan all drives", true, .ScanAll)
+            }
+        }
+    }
+}
+
+fn key(mut v: ui.View<Msg>, name: str, text: str, main: bool, msg: Msg) {
+    let st = v.style(ui.Style {
+        font: font(13.0, ui.FACE_MEDIUM), color: rgb(TEXT), radius: 8.0, pad: ui.Insets.xy(14.0, 7.0)
+        bg: rgb(if main { PRIMARY } else { KEY }), hover_bg: rgb(if main { PRIMARY_HOVER } else { KEY_HOVER }), pressed_bg: rgb(KEY)
+        border_w: 1.0, border: rgb(if main { 0x5a5a5a } else { KEY_EDGE })
+    })
+    v.button_styled(name, text, st, msg)
+}
+
+/// Two choices in a well. The chosen one's key slides under the words.
+fn switcher(a: App, mut v: ui.View<Msg>) {
+    let well = v.style(ui.Style { bg: rgb(WELL), border_w: 1.0, border: rgb(0x242424), radius: 10.0, pad: ui.Insets.all(3.0) })
+    let cell = v.style(ui.Style { bg: rgb(KEY), border_w: 1.0, border: rgb(KEY_EDGE), radius: 7.0, transition: swift() })
+    v.stack("switch", ui.Box { w: .Fixed { pt: SEG_W * 2.0 + 6.0 }, h: .Fixed { pt: 34.0 }, style: well }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.spacer("before", .Fixed { pt: a.view.to_f32() * SEG_W }, .Fill)
+            v.rect("cell", ui.Box { w: .Fixed { pt: SEG_W }, h: .Fill, style: cell })
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            choice(mut v, "changed", "What changed", a.view == 0, .View(0))
+            choice(mut v, "big", "Biggest folders", a.view == 1, .View(1))
+        }
+    }
+}
+
+fn choice(mut v: ui.View<Msg>, name: str, text: str, chosen: bool, msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+        color: rgb(if chosen { TEXT } else { FAINT }), hover_color: rgb(TEXT)
+    })
+    v.button_box(name, text, .Fixed { pt: SEG_W }, .Fill, st, msg)
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn letter(d: Drive) -> str { d.root[0..1].clone() }
+
+fn side(a: App, mut v: ui.View<Msg>) {
+    v.scroll("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        all_row(a, mut v)
+        for i in 0..a.drives.len() { drive_row(a, i, mut v) }
+    }
+}
+
+fn row_style(mut v: ui.View<Msg>, chosen: bool) -> ui.StyleId {
+    v.style(ui.Style { radius: 6.0, bg: rgb(if chosen { LIFT } else { TRAY }), hover_bg: rgb(if chosen { LIFT } else { HOVER }), clip_children: true })
+}
+
+fn all_row(a: App, mut v: ui.View<Msg>) {
+    let chosen = a.picked is .None
+    let st = row_style(mut v, chosen)
+    let name = words(mut v, 13.5, ui.FACE_MEDIUM, TEXT)
+    v.row("all", ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.text("name", "All drives", name)
+        v.space()
+        change_text(mut v, total_change(a))
+    }
+    v.on_click(.All)
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn total_change(a: App) -> i64 {
+    let sum: i64 = 0
+    for d in a.drives { sum += d.report.change }
+    sum
+}
+
+/// `+1.2 GB` in the colour of growth or shrinking, or nothing at all.
+fn change_text(mut v: ui.View<Msg>, bytes: i64) {
+    if bytes == 0 { return }
+    let st = words(mut v, 13.0, ui.FACE_MEDIUM, if bytes > 0 { GREW } else { SHRANK })
+    v.text("change", diskdiff.signed(bytes), st)
+}
+
+fn drive_row(a: App, i: u64, mut v: ui.View<Msg>) {
+    let d = a.drives[i]
+    let chosen = a.picked == .Some(i)
+    let st = row_style(mut v, chosen)
+    let tile = v.style(ui.Style { bg: rgb(TILES[i % 6]), radius: 5.0 })
+    let on_tile = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_BOLD, .Center), color: rgb(0xffffff) })
+    let name = words(mut v, 13.5, ui.FACE_MEDIUM, TEXT)
+    let note = words(mut v, 12.0, ui.FACE_REGULAR, if d.report.error != "" && d.phase == .Idle { GREW } else { FAINT })
+    v.col_ix(i, ui.Box { h: .Fixed { pt: DRIVE_H }, gap: 5.0, justify: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.row("tile", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 }, align: .Center, style: tile }) { mut v =>
+                v.text_box("letter", letter(d), .Fill, .Hug, on_tile)
+            }
+            v.text("name", if d.label == "" { "Local Disk" } else { shorten(d.label, 14) }, name)
+            v.space()
+            v.text("note", note_of(d), note)
+        }
+        meter(d, mut v)
+    }
+    v.on_click(.Pick(i))
+    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    v.describe_label("Drive ${letter(d)}, ${d.label}, ${note_of(d)}")
+}
+
+/// How full the drive is, or how far its scan has come.
+fn meter(d: Drive, mut v: ui.View<Msg>) {
+    let busy = d.phase == .Reading || d.phase == .Comparing
+    let part = if d.phase == .Comparing { 1.0f32 } else if busy { d.percent.to_f32() / 100.0 } else { share(d.used, d.total) }
+    let color = if busy { BUSY } else if share(d.used, d.total) > 0.9 { GREW } else { FILL }
+    let groove = v.style(ui.Style { bg: rgb(GROOVE), corners: .Capsule, clip_children: true })
+    let fill = v.style(ui.Style { bg: rgb(color), corners: .Capsule, transition: swift() })
+    v.row("meter", ui.Box { w: .Fixed { pt: METER_W }, h: .Fixed { pt: 4.0 }, style: groove }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed { pt: METER_W * part }, h: .Fill, style: fill })
+        v.spring_size()
+    }
+}
+
+fn note_of(d: Drive) -> str {
+    match d.phase {
+        .Waiting => "Waiting"
+        .Reading => "Scanning ${d.percent}%"
+        .Comparing => "Comparing"
+        _ => if d.report.error != "" { "Problem" } else { "${diskdiff.show_size(d.total - d.used)} free" }
+    }
+}
+
+fn share(part: u64, whole: u64) -> f32 {
+    if whole == 0 { return 0.0 }
+    let x = part.to_f32() / whole.to_f32()
+    if x > 1.0 { 1.0 } else { x }
+}
+
+fn pane(a: App, mut v: ui.View<Msg>) {
+    let problem = trouble(a)
+    let about_st = words(mut v, 12.5, ui.FACE_REGULAR, if problem != "" { GREW } else { MUTED })
+    v.col("pane", ui.Box { h: .Fill }) { mut v =>
+        v.row("about", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("text", if problem != "" { problem } else { about(a) }, .Fill, .Fixed { pt: 18.0 }, about_st)
+            if a.view == 0 && a.picked is .Some(i) { change_text(mut v, a.drives[i].report.change) }
+            if a.can_copy() { copy_key(a, mut v) }
+        }
+        rows(a, mut v)
+    }
+}
+
+/// Copies what is on screen for a coding agent. Its width is fixed, so its answer moves nothing.
+fn copy_key(a: App, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: rgb(if a.copy_note == "" { MUTED } else { TEXT }), hover_color: rgb(TEXT)
+        radius: 7.0, bg: rgb(TRAY), hover_bg: rgb(KEY), pressed_bg: rgb(HOVER), border_w: 1.0, border: rgb(0x343434)
+    })
+    v.button_box("copy", if a.copy_note == "" { "Copy for agent" } else { a.copy_note.clone() }, .Fixed { pt: 122.0 }, .Fixed { pt: 28.0 }, st, .Copy)
+}
+
+/// The first problem among the drives on screen.
+fn trouble(a: App) -> str {
+    for i in 0..a.drives.len() {
+        if a.picked is .Some(p) && p != i { continue }
+        if a.drives[i].phase == .Idle && a.drives[i].report.error != "" { return "${letter(a.drives[i])}:  ${a.drives[i].report.error}" }
+    }
+    ""
+}
+
+/// Says what the list is showing.
+fn about(a: App) -> str {
+    if a.opening() { return "" }
+    if a.picked is .Some(i) {
+        let r = a.drives[i].report
+        if r.scanned == "" { return "Not scanned yet" }
+        if a.view == 1 { return "Folders of 1 GB or more, scanned ${r.scanned}" }
+        if r.since == "" { return "First scanned ${r.scanned}" }
+        return "From ${r.since} to ${r.scanned}"
+    }
+    if a.view == 1 { "Folders of 1 GB or more" } else { "Between the last two scans of each drive" }
+}
+
+fn rows(a: App, mut v: ui.View<Msg>) {
+    // A list of its own for each choice, so it starts at its top and fades in.
+    let list_key = "list-${a.view}-${if a.picked is .Some(i) { i + 1 } else { 0u64 }}"
+    let fade = v.style(ui.Style { fade_enter: true, transition: swift() })
+    if a.lines.len() == 0 {
+        if a.opening() { return }
+        let (title, detail) = empty_text(a)
+        v.col("$list_key-empty", ui.Box { h: .Fill, style: fade }) { mut v =>
+            ui.kit.empty_state(mut v, "empty", "", title, detail, "", .Dark, .None)
+        }
+        return
+    }
+    let most = diskdiff.size_of(a.lines[0].bytes)
+    let row = v.style(ui.Style { radius: 6.0, bg: rgb(TRAY), hover_bg: rgb(HOVER), pressed_bg: rgb(LIFT), clip_children: true })
+    let name = words(mut v, 13.5, ui.FACE_MEDIUM, TEXT)
+    let place = words(mut v, 13.0, ui.FACE_REGULAR, FAINT)
+    let tag = words(mut v, 12.0, ui.FACE_REGULAR, MUTED)
+    let clip = v.style(ui.Style { clip_children: true })
+    let number = ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Right)
+    let amount = [v.style(ui.Style { font: number, color: rgb(TEXT) }), v.style(ui.Style { font: number, color: rgb(GREW) }), v.style(ui.Style { font: number, color: rgb(SHRANK) })]
+    let bar = [
+        v.style(ui.Style { corners: .Capsule, bg: rgb(FILL), transition: swift() })
+        v.style(ui.Style { corners: .Capsule, bg: rgb(GREW), transition: swift() })
+        v.style(ui.Style { corners: .Capsule, bg: rgb(SHRANK), transition: swift() })
+    ]
+    v.scroll(list_key, ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 }, style: fade }) { mut v =>
+        for i in 0..a.lines.len() {
+            let l = a.lines[i]
+            let look: u64 = if a.view == 1 { 0 } else if l.bytes > 0 { 1 } else { 2 }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
+                v.text_box("amount", if a.view == 1 { diskdiff.show_size(l.bytes.to_u64()) } else { diskdiff.signed(l.bytes) }, .Fixed { pt: 76.0 }, .Hug, amount[look])
+                v.row("track", ui.Box { w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 4.0 } }) { mut v =>
+                    let w = BAR_W * share(diskdiff.size_of(l.bytes), most)
+                    v.rect("bar", ui.Box { w: .Fixed { pt: if w < 4.0 { 4.0 } else { w } }, h: .Fill, style: bar[look] })
+                    v.spring_size()
+                }
+                v.row("where", ui.Box { h: .Fill, align: .Center, gap: 10.0, style: clip }) { mut v =>
+                    let short = shorten(l.name, 44)
+                    v.text("name", short, name)
+                    // One line's height, so a long path ends in an ellipsis instead of wrapping.
+                    v.text_box("place", shorten(l.place, 84 - short.len()), .Fill, .Fixed { pt: 18.0 }, place)
+                }
+                if a.view == 0 && l.change == .New { v.text("tag", "New", tag) }
+                if a.view == 0 && l.change == .Gone { v.text("tag", "Deleted", tag) }
+            }
+            v.on_click(.Open(i))
+            v.describe_click_label("Show in Explorer")
+        }
+    }
+}
+
+fn empty_text(a: App) -> (str, str) {
+    if a.scanning() { return ("Scanning", "You can keep using your PC.") }
+    let scanned = false
+    let compared = false
+    for i in 0..a.drives.len() {
+        if a.picked is .Some(p) && p != i { continue }
+        if a.drives[i].report.scanned != "" { scanned = true }
+        if a.drives[i].report.since != "" { compared = true }
+    }
+    if !scanned { return ("Nothing scanned yet", "Scanning only reads folder sizes. Your files are never changed.") }
+    if a.view == 1 { return ("No big folders", "No folder here holds 1 GB or more.") }
+    if compared { return ("Nothing big changed", "No folder changed by 10 MB or more.") }
+    ("Nothing to compare yet", "Scan again in a few days to see what grew.")
+}
+
+/// Keeps the start and end of a long name, with an ellipsis in the middle.
+fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let head = max / 3
+    while !s.is_char_boundary(head) { head -= 1 }
+    let tail = s.len() - (max - max / 3)
+    while !s.is_char_boundary(tail) { tail += 1 }
+    "${s[0..head]}…${s[tail..s.len()]}"
+}

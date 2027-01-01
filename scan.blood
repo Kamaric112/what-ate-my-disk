@@ -1,0 +1,92 @@
+/// Walking a drive and adding up file sizes per folder.
+namespace diskdiff
+
+pub const MB: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Ok,
+    /// Some files in the folder could not be measured.
+    Partial,
+    /// The folder could not be listed, so nothing below it is known.
+    Unreadable,
+}
+
+/// One folder. `path` is relative to the scanned root, and `own` counts only files directly in it.
+@derive(Eq, Show)
+pub struct Node { pub path: str, pub own: u64, pub files: u64, pub state: State }
+
+/// Every folder of one scan, each parent before its children. The first is the root itself.
+@derive(Eq, Show)
+pub struct Scan { pub nodes: Vec<Node> }
+
+@derive(Copy)
+struct FileSize { id: u64, len: u64 }
+
+struct DirRead { node: Node, dirs: Vec<str>, files: Vec<FileSize> }
+
+fn read_dir(root: str, rel: str) -> DirRead needs { Folders } {
+    let sep = root[root.len() - 1..root.len()]
+    let out = DirRead { node: Node { path: rel.clone(), own: 0, files: 0, state: .Ok }, dirs: [], files: [] }
+    let .Some(listing) = Folders.read("$root$rel") else {
+        out.node.state = .Unreadable
+        return out
+    }
+    if !listing.complete { out.node.state = .Partial }
+    for e in listing.entries {
+        if e.dir {
+            out.dirs.push(if rel == "" { e.name.clone() } else { "$rel$sep${e.name}" })
+        } else {
+            out.node.files += 1
+            if e.id == 0 { out.node.own += e.len } else if e.len > 0 { out.files.push(FileSize { id: e.id, len: e.len }) }
+        }
+    }
+    out
+}
+
+/// A scan in progress. Each `step` reads a few more folders, so a window can draw in between.
+pub struct Walk {
+    pub root: str
+    pub nodes: Vec<Node>
+    /// Folders found at the current depth, and how many of them are done.
+    level: Vec<str>
+    at: u64
+    /// Folders found one level deeper.
+    next: Vec<str>
+    /// Files counted so far. A hard-linked file counts only in the first folder that has it.
+    seen: Set<u64>
+    pub bytes: u64
+}
+
+pub fn Walk.start(root: str) -> Walk {
+    Walk { root: root.clone(), nodes: [], level: [""], at: 0, next: [], seen: Set.new(), bytes: 0 }
+}
+
+/// Reads up to `count` folders across all cores. Returns `false` once everything has been read.
+pub fn Walk.step(mut w: Walk, count: u64) -> bool needs { Folders, std.tasks.Tasks } {
+    let left = w.level.len() - w.at
+    let end = w.at + (if count < left { count } else { left })
+    let root = w.root.clone()
+    let reads = std.tasks.par_map_dynamic(w.level[w.at..end], 4, { rel => read_dir(root, rel) })
+    for r in reads {
+        let node = r.node.clone()
+        for f in r.files { if w.seen.insert(f.id) { node.own += f.len } }
+        w.bytes += node.own
+        w.nodes.push(node)
+        for d in r.dirs { w.next.push(d.clone()) }
+    }
+    w.at = end
+    if w.at == w.level.len() {
+        w.level = move w.next
+        w.next = []
+        w.at = 0
+    }
+    w.level.len() > 0
+}
+
+/// Scans everything under `root`.
+pub fn scan(root: str) -> Scan needs { Folders, std.tasks.Tasks } {
+    let w = Walk.start(root)
+    while w.step(65_536) {}
+    Scan { nodes: move w.nodes }
+}

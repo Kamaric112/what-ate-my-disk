@@ -1,0 +1,172 @@
+namespace diskdiff
+
+fn node(path: str, own: u64) -> Node { Node { path: path.clone(), own, files: 1, state: .Ok } }
+
+fn sum(d: Diff) -> i64 {
+    let t = d.small
+    for r in d.rows { t += r.bytes }
+    t
+}
+
+test "roots end in a separator" {
+    assert root_of("D:") == "D:\\"
+    assert root_of("D:\\") == "D:\\"
+    assert root_of("D:\\games") == "D:\\games\\"
+    assert root_of("/home/x") == "/home/x/"
+}
+
+test "different roots never share a saved scan" {
+    assert key_of("D:\\") == key_of("d:\\")
+    assert key_of("D:\\a b\\") != key_of("D:\\a_b\\")
+}
+
+test "a scan adds up files per folder" {
+    provide { std.sys.MemFs, PlainFolders, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/d/games/big")?
+        std.sys.write_text("/d/a.txt", "12345")?
+        std.sys.write_text("/d/games/b.txt", "123")?
+        std.sys.write_text("/d/games/big/c.txt", "1234567")?
+        let s = scan("/d/")
+        assert s.nodes.len() == 3
+        assert s.nodes[0] == node("", 5)
+        assert s.nodes[1] == node("games", 3)
+        assert s.nodes[2] == node("games/big", 7)
+    }
+}
+
+test "a missing root is reported as unreadable" {
+    provide { std.sys.MemFs, PlainFolders, std.tasks.PoolTasks } {
+        assert scan("/nope/").nodes[0].state == .Unreadable
+    }
+}
+
+test "saved scans read back the same" {
+    let s = Scan { nodes: [node("", 1), node("Liên Minh", 2), Node { path: "x", own: 0, files: 0, state: .Unreadable }] }
+    assert decode(encode(s))? == s
+}
+
+test "a cut-off scan is refused" {
+    let text = encode(Scan { nodes: [node("", 1), node("a", 2)] })
+    assert (try decode(text[0..text.len() - 8])) is .Err(_)
+    assert (try decode("")) is .Err(_)
+}
+
+test "a new folder is one row" {
+    let before = Scan { nodes: [node("", 1)] }
+    let after = Scan { nodes: [node("", 1), node("g", 50), node("g\\x", 60), node("g\\x\\y", 70)] }
+    let d = diff(before, after, 100)
+    assert d.rows == [Row { path: "g", bytes: 180, change: .New }]
+    assert d.total == 180 && d.small == 0
+    let gone = diff(after, before, 100)
+    assert gone.rows == [Row { path: "g", bytes: -180, change: .Gone }]
+}
+
+test "small changes add up in the parent folder" {
+    let before = Scan { nodes: [node("", 0), node("g", 0), node("g\\a", 10), node("g\\b", 10)] }
+    let after = Scan { nodes: [node("", 0), node("g", 0), node("g\\a", 70), node("g\\b", 70)] }
+    assert diff(before, after, 100).rows == [Row { path: "g", bytes: 120, change: .Grew }]
+}
+
+test "growth and shrinkage do not hide each other" {
+    let before = Scan { nodes: [node("", 0), node("a", 0), node("b", 500)] }
+    let after = Scan { nodes: [node("", 0), node("a", 500), node("b", 0)] }
+    let d = diff(before, after, 100)
+    assert d.rows.len() == 2 && d.total == 0
+}
+
+test "an unreadable folder is not reported as deleted" {
+    let before = Scan { nodes: [node("", 0), node("p", 10), node("p\\q", 900)] }
+    let after = Scan { nodes: [node("", 0), Node { path: "p", own: 0, files: 0, state: .Unreadable }] }
+    let d = diff(before, after, 1)
+    assert d.rows.len() == 0 && d.total == 0 && d.skipped == 1
+}
+
+test "sizes are readable" {
+    assert show_size(0) == "0 B"
+    assert show_size(1536) == "1.5 KB"
+    assert show_size(1_048_576) == "1.0 MB"
+    assert show_size(234_000_000_000) == "217.9 GB"
+}
+
+/// A random tree where each folder's parent is one made earlier.
+fn random_scan(mut random: std.Tape) -> Scan {
+    let names = ["a", "b", "c"]
+    let nodes: Vec<Node> = [node("", random.pick(300))]
+    for _ in 0..random.pick(12) {
+        let up = nodes[random.pick(nodes.len())].path.clone()
+        let name = names[random.pick(3)]
+        let p = if up == "" { name.clone() } else { "$up\\$name" }
+        let seen = false
+        for n in nodes { if n.path == p { seen = true } }
+        if !seen { nodes.push(node(p, random.pick(300))) }
+    }
+    Scan { nodes }
+}
+
+test "every changed byte is counted exactly once" (seed: u64, mut random: std.Tape) {
+    let before = random_scan(mut random)
+    let after = random_scan(mut random)
+    let d = diff(before, after, random.pick(400))
+    let want: i64 = 0
+    for n in after.nodes { want += n.own.to_i64() }
+    for n in before.nodes { want -= n.own.to_i64() }
+    assert d.total == want
+    assert sum(d) == want
+}
+
+test "a scan in small steps finds the same folders" {
+    provide { std.sys.MemFs, PlainFolders, std.tasks.PoolTasks } {
+        for d in ["/d/a/b/c", "/d/a/e", "/d/f/g", "/d/h"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/d/a/b/c/x", "123")?
+        std.sys.write_text("/d/f/y", "12")?
+        let w = Walk.start("/d/")
+        let steps: u64 = 1
+        while w.step(1) { steps += 1 }
+        assert steps == 8
+        assert w.bytes == 5
+        assert Scan { nodes: w.nodes } == scan("/d/")
+    }
+}
+
+fn file(name: str, len: u64, id: u64) -> Entry { Entry { name: name.clone(), dir: false, len, id } }
+
+/// Two folders that hold the same hard-linked file, plus one file each of their own.
+layer LinkedFolders: Folders {
+    fn read(path: str) -> Option<Listing> {
+        if path == "/d/" { return .Some(Listing { entries: [Entry { name: "a", dir: true, len: 0 }, Entry { name: "b", dir: true, len: 0 }], complete: true }) }
+        if path == "/d/a" { return .Some(Listing { entries: [file("x", 100, 7), file("y", 1, 8)], complete: true }) }
+        .Some(Listing { entries: [file("x2", 100, 7), file("z", 2, 9)], complete: true })
+    }
+}
+
+test "a hard-linked file is counted once" {
+    provide { LinkedFolders, std.tasks.PoolTasks } {
+        let s = scan("/d/")
+        assert s.nodes[1].own == 101 && s.nodes[2].own == 2
+        assert s.nodes[2].files == 2
+    }
+}
+
+test "the biggest folders add up without overlapping" {
+    let s = Scan { nodes: [node("", 1), node("a", 5), node("b", 2), node("a\\big", 90), node("a\\tiny", 4), node("b\\c", 3)] }
+    let rows = biggest(s, 9)
+    assert rows.len() == 2
+    assert rows[0].path == "a\\big" && rows[0].bytes == 90
+    assert rows[1].path == "a" && rows[1].bytes == 9
+}
+
+test "only the newest scans are kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let s = Scan { nodes: [node("", 1)] }
+        for _ in 0..KEEP + 3 {
+            let _ = save("D:\\", s)?
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let _ = save("E:\\", s)?
+        let all = saved("D:\\")?
+        assert all.len() == KEEP
+        assert all[0].at_ns < all[KEEP - 1].at_ns
+        assert load(all[0])? == s
+        assert saved("E:\\")?.len() == 1
+    }
+}

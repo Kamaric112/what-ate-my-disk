@@ -1,0 +1,114 @@
+/// Listing one folder with the size of every file in it.
+namespace diskdiff
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    pub dir: bool
+    /// Space the file takes.
+    pub len: u64
+    /// The same for every name of one hard-linked file. 0 if unknown.
+    pub id: u64 = 0
+}
+
+/// `complete` is false when some entries could not be read. Links and junctions are left out.
+@derive(Eq, Show)
+pub struct Listing { pub entries: Vec<Entry>, pub complete: bool }
+
+pub shareable service Folders {
+    /// The entries of the folder at `path`, or `.None` if it cannot be opened.
+    fn read(path: str) -> Option<Listing>
+}
+
+/// Works on any system, at the cost of one extra call per file.
+pub layer PlainFolders: Folders needs { std.sys.Fs } {
+    fn read(path: str) -> Option<Listing> {
+        let names = try { std.sys.Fs.list_lossless(path)? } catch { std.sys.IoError { .. } => return .None }
+        let sep = if path.ends_with("\\") || path.ends_with("/") { "" } else if path.contains("/") { "/" } else { "\\" }
+        let out = Listing { entries: [], complete: names.invalid.len() == 0 }
+        for e in names.entries {
+            match e.kind {
+                .Dir => out.entries.push(Entry { name: e.name.clone(), dir: true, len: 0 })
+                .File => try {
+                    let len = std.sys.Fs.stat("$path$sep${e.name}")?.len
+                    out.entries.push(Entry { name: e.name.clone(), dir: false, len })
+                } catch {
+                    std.sys.IoError { .. } => { out.complete = false }
+                }
+                _ => {}
+            }
+        }
+        .Some(out)
+    }
+}
+
+const NO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const NO_MORE_FILES: u32 = 18
+const LIST_FOLDER: u32 = 1
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const OPEN_FOLDER: u32 = 0x200_0000
+const ID_BOTH_DIRECTORY_INFO: u32 = 10
+const ATTR_DIR: u32 = 0x10
+const ATTR_LINK: u32 = 0x400
+/// Sparse, compressed or cloud-only files, which take less space than their length.
+const ATTR_SMALLER: u32 = 0x40_0A00
+/// Set in a reparse tag that points somewhere else, such as a junction or symbolic link.
+const TAG_ELSEWHERE: u32 = 0x2000_0000
+/// Buffer size for one call, in 8-byte words.
+const WORDS: u64 = 4096
+
+pub shareable extern service WinFolder {
+    fn open(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn read_entries(handle: u64, class: u32, @ptr mut buf: [u64], size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+}
+
+/// Gets names, sizes and file ids together from Windows, many files per call.
+pub layer WindowsFolders: Folders needs { WinFolder } {
+    fn read(path: str) -> Option<Listing> {
+        let handle = WinFolder.open(std.sys.to_win32_wide_path(path), LIST_FOLDER, SHARE_ALL, 0, OPEN_EXISTING, OPEN_FOLDER, 0)
+        if handle == NO_HANDLE { return .None }
+        let out = Listing { entries: [], complete: true }
+        let buf: Vec<u64> = Vec.filled(WORDS, 0)
+        while WinFolder.read_entries(handle, ID_BOTH_DIRECTORY_INFO, mut buf, (WORDS * 8).to_u32()) != 0 {
+            push_entries(buf, mut out)
+        }
+        if WinFolder.last_error() != NO_MORE_FILES { out.complete = false }
+        let _ = WinFolder.close(handle)
+        .Some(out)
+    }
+}
+
+fn u32_at(buf: [u64], at: u64) -> u32 { ((buf[at / 8] >> (at % 8 * 8).to_u32()) & 0xFFFF_FFFF).to_u32() }
+
+/// Reads the `FILE_ID_BOTH_DIR_INFO` records in `buf`. Each starts on an 8-byte boundary.
+fn push_entries(buf: [u64], mut out: Listing) {
+    let at: u64 = 0
+    loop {
+        let attrs = u32_at(buf, at + 56)
+        let units: Vec<u16> = []
+        for k in 0..u32_at(buf, at + 60).to_u64() / 2 {
+            let b = at + 104 + k * 2
+            units.push(((buf[b / 8] >> (b % 8 * 8).to_u32()) & 0xFFFF).to_u16())
+        }
+        // For a link, this field holds what kind of link it is.
+        let elsewhere = attrs & ATTR_LINK != 0 && u32_at(buf, at + 64) & TAG_ELSEWHERE != 0
+        if !elsewhere {
+            try {
+                let name = std.sys.utf16_slice_to_utf8(units)?
+                if name != "." && name != ".." {
+                    let dir = attrs & ATTR_DIR != 0
+                    let len = if dir { 0u64 } else if attrs & ATTR_SMALLER != 0 { buf[(at + 48) / 8] } else { buf[(at + 40) / 8] }
+                    out.entries.push(Entry { name, dir, len, id: buf[(at + 96) / 8] })
+                }
+            } catch {
+                std.sys.Utf16Invalid { .. } => { out.complete = false }
+            }
+        }
+        let next = u32_at(buf, at).to_u64()
+        if next == 0 { break }
+        at += next
+    }
+}

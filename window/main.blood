@@ -1,0 +1,101 @@
+/// A window showing what grew, what shrank and what is biggest on every drive.
+namespace diskwindow
+
+/// The window's own event queue, which any thread may post to.
+shareable extern service Wake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+shareable extern service Explorer {
+    fn run(window: u64, @ptr verb: [u16], @ptr path: [u16], args: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+}
+
+const SHOW_NORMAL: i32 = 1
+
+/// Runs the window until something happens in it. Returns `false` once it is closed.
+fn turn_window(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) -> bool needs { ui.WindowHost } {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: 1000.0, h: 680.0 }, min: .Some(ui.Size { w: 760.0, h: 440.0 }) }
+        capacity: 2048
+    }
+    r.next(
+        mut a,
+        { _, mut sh => sh.window_with(ui.app.MAIN, "What ate my disk?", spec) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            s.update(msg)
+            if msg == .Copy { cmds.after(std.time.millis(1800), .CopyShown(s.copies)) }
+        },
+    )
+}
+
+/// Does jobs until their channel closes, waking the window at each piece of news.
+fn do_jobs(jobs: std.sync.Channel<Job>, news: std.sync.Channel<News>, turn: std.sync.Atomic<u64>, host: u64) needs { Wake, diskdiff.Folders, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        run_job(job, turn) { move n =>
+            let _ = news.try_send(move n)
+            let _ = Wake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+        }
+    }
+}
+
+fn open_folders(paths: std.sync.Channel<str>) needs { Explorer } {
+    loop {
+        let path = paths.recv() catch { std.sync.ChannelClosed {} => break }
+        let _ = Explorer.run(0, std.sys.utf8_to_utf16_nul("explore"), std.sys.utf8_to_utf16_nul(path), 0, 0, SHOW_NORMAL)
+    }
+}
+
+/// Opens the window and keeps it going, with the slow work on threads of their own.
+fn run_app() needs { ui.WindowHost, WinDrives, Wake, Explorer, diskdiff.Folders, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let a = App.start(find_drives())
+    // The window comes up before any work starts.
+    if !turn_window(mut r, mut a) { return }
+    let host = r.window_handle(ui.app.MAIN)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let news = std.sync.Channel.new<News>(0)
+    let opens = std.sync.Channel.new<str>(0)
+    let turn = std.sync.Atomic.new(0u64)
+    scope {
+        let worker = fork { do_jobs(jobs, news, turn, host) }
+        // Explorer can take a moment to answer, so it gets a thread of its own.
+        let opener = fork { open_folders(opens) }
+        loop {
+            turn.store(a.turn, .Release)
+            for j in a.jobs { let _ = jobs.try_send(Job { drive: j.drive, root: j.root.clone(), used: j.used, scan: j.scan, turn: j.turn }) }
+            a.jobs.clear()
+            if a.open is .Some(path) { let _ = opens.try_send(path.clone()) }
+            a.open = .None
+            if a.copy is .Some(text) {
+                a.copy_note = if ui.engine.host_clipboard_write(host, text) { "Copied" } else { "Could not copy" }
+                r.invalidate(ui.app.MAIN)
+            }
+            a.copy = .None
+            while move news.try_recv() is .Ok(n) {
+                if n.what is .Done(_) { measure(mut a.drives[n.drive]) }
+                a.hear(move n)
+                r.invalidate(ui.app.MAIN)
+            }
+            if !turn_window(mut r, mut a) { break }
+        }
+        turn.store(std.u64.MAX, .Release)
+        jobs.close()
+        opens.close()
+        let _ = worker.join()
+        let _ = opener.join()
+    }
+    jobs.release()
+    news.release()
+    opens.release()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, diskdiff.WinFolder, diskdiff.WindowsFolders, WinDrives, Wake, Explorer, ui.WindowHost } {
+        // The worker may only read a copy of the environment.
+        provide { std.sys.Env.Snapshot } { run_app() }
+    }
+    0
+}

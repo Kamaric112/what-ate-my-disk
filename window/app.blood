@@ -1,0 +1,153 @@
+/// What the window shows, and what each click, key and piece of news does to it. Nothing here waits:
+/// slow work goes out through `jobs` and comes back as `News`.
+namespace diskwindow
+
+const MAX_ROWS: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Msg { ScanAll, Scan(u64), Stop, Pick(u64), All, Next, Back, View(u64), Open(u64), Copy, CopyShown(u64) }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Opening, Idle, Waiting, Reading, Comparing }
+
+pub struct Drive {
+    pub root: str
+    pub label: str = ""
+    pub total: u64 = 0
+    pub used: u64 = 0
+    pub phase: Phase = .Opening
+    /// How much of the drive the running scan has counted, from 0 to 99.
+    pub percent: u64 = 0
+    pub report: Report = Report {}
+}
+
+/// One row on screen. `path` is the folder a click opens.
+@derive(Eq, Show)
+pub struct Line { pub name: str, pub place: str, pub path: str, pub bytes: i64, pub change: diskdiff.Change }
+
+pub struct App {
+    pub drives: Vec<Drive>
+    /// Work to hand to the background thread, and a folder to show in Explorer.
+    pub jobs: Vec<Job> = []
+    pub open: Option<str> = .None
+    /// Goes up when the person stops a scan. Older jobs and their news are then ignored.
+    pub turn: u64 = 0
+    pub picked: Option<u64> = .None
+    /// 0 shows changes, 1 shows the biggest folders.
+    pub view: u64 = 0
+    pub lines: Vec<Line> = []
+    /// Text to put on the clipboard, how that went, and how many times it was asked for.
+    pub copy: Option<str> = .None
+    pub copy_note: str = ""
+    pub copies: u64 = 0
+}
+
+/// The app with every drive's saved scans still to be opened.
+pub fn App.start(move drives: Vec<Drive>) -> App {
+    let a = App { drives: move drives }
+    for i in 0..a.drives.len() { a.send(i, false) }
+    a
+}
+
+fn App.send(mut a: App, i: u64, scan: bool) {
+    a.jobs.push(Job { drive: i, root: a.drives[i].root.clone(), used: a.drives[i].used, scan, turn: a.turn })
+}
+
+/// Whether drive `i` is among those on screen.
+pub fn App.shows(a: App, i: u64) -> bool { a.picked is .None || a.picked == .Some(i) }
+pub fn App.opening(a: App) -> bool { a.drives.any({ d => d.phase == .Opening }) }
+pub fn App.scanning(a: App) -> bool { a.drives.any({ d => d.phase != .Idle && d.phase != .Opening }) }
+
+pub fn App.update(mut a: App, msg: Msg) {
+    let n = a.drives.len()
+    match msg {
+        .ScanAll => for i in 0..n { a.scan(i) }
+        .Scan(i) => a.scan(i)
+        .Stop => {
+            a.turn += 1
+            for i in 0..n {
+                // Drives still opening were told to stop too, so ask again.
+                if a.drives[i].phase == .Opening { a.send(i, false) } else { a.drives[i].phase = .Idle }
+            }
+        }
+        .Pick(i) => a.picked = .Some(i)
+        .All => a.picked = .None
+        .Next => a.picked = match a.picked { .None => if n > 0 { .Some(0) } else { .None }, .Some(i) => .Some(if i + 1 < n { i + 1 } else { i }) }
+        .Back => a.picked = match a.picked { .None => .None, .Some(i) => if i == 0 { .None } else { .Some(i - 1) } }
+        .View(i) => a.view = i
+        .Open(i) => {
+            if i < a.lines.len() { a.open = .Some(a.lines[i].path.clone()) }
+            return
+        }
+        .Copy => {
+            if a.can_copy() {
+                a.copy = .Some(a.brief())
+                a.copies += 1
+            }
+            return
+        }
+        // Only the newest copy's own timer clears its note.
+        .CopyShown(n) => {
+            if n == a.copies { a.copy_note = "" }
+            return
+        }
+    }
+    a.refresh()
+}
+
+fn App.scan(mut a: App, i: u64) {
+    if a.drives[i].phase != .Idle { return }
+    a.drives[i].phase = .Waiting
+    a.drives[i].percent = 0
+    a.send(i, true)
+}
+
+/// Takes in what the background thread has to say.
+pub fn App.hear(mut a: App, move news: News) {
+    if news.turn != a.turn { return }
+    let i = news.drive
+    match move news.what {
+        .Reading(percent) => {
+            a.drives[i].phase = .Reading
+            a.drives[i].percent = percent
+        }
+        .Comparing => a.drives[i].phase = .Comparing
+        .Done(report) => {
+            let was_opening = a.opening()
+            a.drives[i].phase = .Idle
+            a.drives[i].report = move report
+            // With nothing to compare yet, the biggest folders are the useful list.
+            if was_opening && !a.opening() && !a.drives.any({ d => d.report.since != "" }) { a.view = 1 }
+            a.refresh()
+        }
+    }
+}
+
+/// Rebuilds the rows on screen: one drive's, or all drives' together.
+fn App.refresh(mut a: App) {
+    a.lines.clear()
+    for i in 0..a.drives.len() {
+        if a.picked is .Some(p) && p != i { continue }
+        let d = a.drives[i]
+        for r in (if a.view == 0 { d.report.changes } else { d.report.big }) {
+            let (place, name) = split_path(d.root, r.path)
+            // A deleted folder can't be opened, so its click shows where it was.
+            let path = if r.change == .Gone { place.clone() } else { "${d.root}${r.path}" }
+            a.lines.push(Line { name, place, path, bytes: r.bytes, change: r.change })
+        }
+    }
+    a.lines.sort_by({ x, y => diskdiff.size_of(y.bytes).cmp(diskdiff.size_of(x.bytes)) })
+    a.lines.truncate(MAX_ROWS)
+}
+
+/// A folder's location and its own name. The drive itself is named as its loose files.
+fn split_path(root: str, path: str) -> (str, str) {
+    if path == "" { return (root.clone(), "Files directly on ${root[0..root.len() - 1]}") }
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let b = path.byte(at)
+        if b == '\\' || b == '/' { return ("$root${path[0..at]}", path[at + 1..path.len()].clone()) }
+    }
+    (root.clone(), path.clone())
+}

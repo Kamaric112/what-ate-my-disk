@@ -1,0 +1,136 @@
+/// The slow work, done on a background thread so the window never waits for a disk.
+namespace diskwindow
+
+/// Changes smaller than this are left out of the list.
+const MIN_CHANGE: u64 = 10 * diskdiff.MB
+/// Folders smaller than this are left out of the biggest list.
+const MIN_BIG: u64 = 1024 * diskdiff.MB
+/// Folders read between two looks at whether to stop.
+const BATCH: u64 = 512
+
+/// Scans a drive, or only opens its saved scans. `turn` is the app's when it asked.
+pub struct Job { pub drive: u64, pub root: str, pub used: u64, pub scan: bool, pub turn: u64 }
+
+pub enum What { Reading(u64), Comparing, Done(Report) }
+
+pub struct News { pub drive: u64, pub turn: u64, pub what: What }
+
+/// What is known about a drive from its saved scans.
+@derive(Eq, Show)
+pub struct Report {
+    /// When the newest scan was made, and the one it is compared with. Empty if there is none.
+    pub scanned: str = ""
+    pub since: str = ""
+    pub change: i64 = 0
+    pub changes: Vec<diskdiff.Row> = []
+    pub big: Vec<diskdiff.Row> = []
+    /// Bytes counted in files, and the folders that could not be fully read.
+    pub counted: u64 = 0
+    pub locked: Vec<str> = []
+    /// The saved files of the newest scan and the one it is compared with.
+    pub file: str = ""
+    pub since_file: str = ""
+    pub error: str = ""
+}
+
+/// Does `job`, telling the window as it goes. Gives up, saying and saving nothing, once `turn` moves on.
+pub fn run_job(job: Job, turn: std.sync.Atomic<u64>, tell: |move News| -> ()) needs { diskdiff.Folders, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if turn.load(.Acquire) != job.turn { return }
+    if !job.scan {
+        tell(News { drive: job.drive, turn: job.turn, what: .Done(open_saved(job.root)) })
+        return
+    }
+    let w = diskdiff.Walk.start(job.root)
+    let last: u64 = 0
+    tell(News { drive: job.drive, turn: job.turn, what: .Reading(0) })
+    while w.step(BATCH) {
+        if turn.load(.Acquire) != job.turn { return }
+        let percent = if job.used == 0 { 0u64 } else { w.bytes * 100 / job.used }
+        if percent > 99 { percent = 99 }
+        if percent != last {
+            last = percent
+            tell(News { drive: job.drive, turn: job.turn, what: .Reading(percent) })
+        }
+    }
+    tell(News { drive: job.drive, turn: job.turn, what: .Comparing })
+    let report = finish(job.root, diskdiff.Scan { nodes: move w.nodes })
+    tell(News { drive: job.drive, turn: job.turn, what: .Done(move report) })
+}
+
+const DAMAGED: str = "The last saved scan is damaged. Scan again to start fresh."
+
+/// The newest saved scan of `root`, compared with the one before it.
+fn open_saved(root: str) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r = Report {}
+    try {
+        let all = diskdiff.saved(root)?
+        if all.len() == 0 { return r }
+        let newest = all[all.len() - 1]
+        let now = diskdiff.load(newest)?
+        if all.len() > 1 {
+            let before = all[all.len() - 2]
+            compare(mut r, diskdiff.load(before)?, now, before)
+        }
+        weigh(mut r, now)
+        r.file = newest.path.clone()
+        r.scanned = when(newest.at_ns)
+    } catch {
+        std.sys.IoError { .. } => { r.error = "Could not open the last saved scan." }
+        std.Malformed { .. } => { r.error = DAMAGED }
+        diskdiff.BadScan {} => { r.error = DAMAGED }
+    }
+    r
+}
+
+/// Compares a finished scan with the last saved one, then saves it.
+fn finish(root: str, now: diskdiff.Scan) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r = Report {}
+    if now.nodes[0].state is .Unreadable {
+        r.error = "Could not read this drive."
+        return r
+    }
+    weigh(mut r, now)
+    try {
+        let all = diskdiff.saved(root)?
+        if all.len() > 0 {
+            let before = all[all.len() - 1]
+            compare(mut r, diskdiff.load(before)?, now, before)
+        }
+    } catch {
+        std.sys.IoError { .. } => { r.error = "Could not open the last saved scan." }
+        std.Malformed { .. } => { r.error = "The last saved scan was damaged, so this one starts fresh." }
+        diskdiff.BadScan {} => { r.error = "The last saved scan was damaged, so this one starts fresh." }
+    }
+    try {
+        let s = diskdiff.save(root, now)?
+        r.scanned = when(s.at_ns)
+        r.file = s.path.clone()
+    } catch {
+        std.sys.IoError { .. } => { r.error = "Could not save this scan." }
+    }
+    r
+}
+
+fn compare(mut r: Report, before: diskdiff.Scan, now: diskdiff.Scan, from: diskdiff.Saved) needs { std.sys.Clock } {
+    let d = diskdiff.diff(before, now, MIN_CHANGE)
+    r.change = d.total
+    r.changes = move d.rows
+    r.since = when(from.at_ns)
+    r.since_file = from.path.clone()
+}
+
+/// Adds up one scan.
+fn weigh(mut r: Report, now: diskdiff.Scan) {
+    r.big = diskdiff.biggest(now, MIN_BIG)
+    for n in now.nodes {
+        r.counted += n.own
+        if n.state != .Ok { r.locked.push(n.path.clone()) }
+    }
+}
+
+/// `1 Jan, 18:05` in local time.
+fn when(ns: i64) -> str needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns }
+    let local = std.time.local(t) catch { std.sys.IoError { .. } => return "an earlier scan" }
+    std.text.trim(std.time.format_civil(local, "%e %b, %H:%M"))
+}

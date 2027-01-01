@@ -1,0 +1,6 @@
+Package {
+    name: "diskdiff"
+    version: "0.1.0"
+    entry: "diskdiff.main"
+    ffi: Ffi { symbols: ["CreateFileW", "GetFileInformationByHandleEx", "CloseHandle", "GetLastError"] }
+}

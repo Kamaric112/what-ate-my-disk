@@ -1,0 +1,63 @@
+/// Shows which folders on a drive grew or shrank since the last scan. Never changes scanned files.
+namespace diskdiff
+
+/// Scan a folder or drive, save its folder sizes, and show what changed since the last scan.
+@derive(cli.Command)
+@cli.Command(name: "diskdiff")
+pub struct Args {
+    @cli.Command(short: "m", help: "Smallest change to show, in MB", default: "10")
+    min_mb: u64,
+    @cli.Command(short: "t", help: "How many rows to show", default: "20")
+    top: u64,
+    @cli.Command(short: "n", help: "Compare only, without saving this scan")
+    no_save: bool,
+    @cli.Command(positional: true, help: "Drive or folder to scan, such as D:")
+    path: str,
+}
+
+fn run(a: Args) -> u8 needs { Folders, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, BadScan } {
+    let root = root_of(a.path)
+    let timer = std.time.Timer.start()
+    std.sys.Stdio.write_out("Scanning $root ...\n")?
+    let now = scan(root)
+    if now.nodes[0].state is .Unreadable {
+        std.sys.Stdio.eprintln("Could not read $root")
+        return 1
+    }
+    std.sys.Stdio.write_out(summary(now, timer.elapsed_ms()))?
+
+    let old = saved(root)?
+    if old.len() == 0 {
+        std.sys.Stdio.write_out("\nThis is the first scan, so there is nothing to compare yet.\n")?
+    } else {
+        let before = load(old[old.len() - 1])?
+        std.sys.Stdio.write_out(report(diff(before, now, a.min_mb * MB), root, a.top))?
+    }
+    if !a.no_save {
+        let _ = save(root, now)?
+        std.sys.Stdio.write_out("\nSaved. Run it again later to see what changed.\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, WinFolder, WindowsFolders } {
+        try {
+            run(cli.parse<Args>(std.os.args())?)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("File error: ${std.sys.IoError { kind, path }}")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("The last saved scan is damaged.")
+                1
+            }
+            BadScan {} => {
+                std.sys.Stdio.eprintln("The last saved scan is damaged.")
+                1
+            }
+            u => cli.report(u),
+        }
+    }
+}

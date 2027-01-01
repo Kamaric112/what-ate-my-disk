@@ -1,0 +1,167 @@
+/// Comparing two scans, and printing the result.
+namespace diskdiff
+
+@derive(Copy, Eq, Show)
+pub enum Change { Grew, Shrank, New, Gone }
+
+@derive(Eq, Show)
+pub struct Row { pub path: str, pub bytes: i64, pub change: Change }
+
+/// `rows` and `small` never overlap, so together they add up to `total`.
+@derive(Eq, Show)
+pub struct Diff { pub rows: Vec<Row>, pub small: i64, pub total: i64, pub skipped: u64 }
+
+struct Pair { path: str, parent: u64, before: Option<u64>, after: Option<u64>, skip: bool }
+
+/// The folder holding `path`: everything before its last separator.
+fn parent_path(path: str) -> str {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let b = path.byte(at)
+        if b == '\\' || b == '/' { return path[0..at] }
+    }
+    ""
+}
+
+/// What changed from `before` to `after`. A change under `min` bytes is passed up to the parent
+/// folder, where small changes can add up to a row. A new or deleted folder is one row.
+pub fn diff(before: Scan, after: Scan, min: u64) -> Diff {
+    let at: Map<str, u64> = Map.new()
+    let pairs: Vec<Pair> = []
+    for i in 0..after.nodes.len() {
+        let p = after.nodes[i].path.clone()
+        let parent = at.lookup(parent_path(p)) ?? 0
+        at.insert(p.clone(), pairs.len())
+        pairs.push(Pair { path: p, parent, before: .None, after: .Some(i), skip: false })
+    }
+    for i in 0..before.nodes.len() {
+        let p = before.nodes[i].path.clone()
+        if at.lookup(p) is .Some(k) {
+            pairs[k].before = .Some(i)
+        } else {
+            let parent = at.lookup(parent_path(p)) ?? 0
+            at.insert(p.clone(), pairs.len())
+            pairs.push(Pair { path: p, parent, before: .Some(i), after: .None, skip: false })
+        }
+    }
+
+    // A folder that could not be listed in either scan hides its whole subtree from the comparison.
+    let out = Diff { rows: [], small: 0, total: 0, skipped: 0 }
+    let own: Vec<i64> = Vec.filled(pairs.len(), 0)
+    for k in 0..pairs.len() {
+        let was = if pairs[k].before is .Some(i) { before.nodes[i].state } else { State.Ok }
+        let is_now = if pairs[k].after is .Some(i) { after.nodes[i].state } else { State.Ok }
+        let blind = was == .Unreadable || is_now == .Unreadable
+        if k > 0 && pairs[pairs[k].parent].skip {
+            pairs[k].skip = true
+        } else if blind {
+            pairs[k].skip = true
+            out.skipped += 1
+        } else if was == .Partial || is_now == .Partial {
+            out.skipped += 1
+        } else {
+            let old_bytes: u64 = if pairs[k].before is .Some(i) { before.nodes[i].own } else { 0 }
+            let new_bytes: u64 = if pairs[k].after is .Some(i) { after.nodes[i].own } else { 0 }
+            own[k] = new_bytes.to_i64() - old_bytes.to_i64()
+            out.total += own[k]
+        }
+    }
+
+    // Parents come before children, so walking backwards finishes every child first.
+    for back in 0..pairs.len() {
+        let k = pairs.len() - 1 - back
+        let bytes = own[k]
+        let up = pairs[k].parent
+        let change: Change = if pairs[k].before.is_none() { .New } else if pairs[k].after.is_none() { .Gone } else if bytes < 0 { .Shrank } else { .Grew }
+        let inside = k > 0 && ((change == .New && pairs[up].before.is_none()) || (change == .Gone && pairs[up].after.is_none()))
+        if !inside && bytes != 0 && size_of(bytes) >= min {
+            out.rows.push(Row { path: pairs[k].path.clone(), bytes, change })
+        } else if k > 0 {
+            own[up] += bytes
+        } else {
+            out.small = bytes
+        }
+    }
+    out.rows.sort_by({ a, b => size_of(b.bytes).cmp(size_of(a.bytes)) })
+    out
+}
+
+/// The heaviest folders of one scan. A folder whose files take less than `min` passes them up to its
+/// parent, so no byte is listed twice.
+pub fn biggest(s: Scan, min: u64) -> Vec<Row> {
+    let at: Map<str, u64> = Map.new()
+    let parents: Vec<u64> = []
+    let own: Vec<u64> = []
+    for i in 0..s.nodes.len() {
+        parents.push(at.lookup(parent_path(s.nodes[i].path)) ?? 0)
+        at.insert(s.nodes[i].path.clone(), i)
+        own.push(s.nodes[i].own)
+    }
+    let out: Vec<Row> = []
+    for back in 0..own.len() {
+        let k = own.len() - 1 - back
+        if own[k] >= min {
+            out.push(Row { path: s.nodes[k].path.clone(), bytes: own[k].to_i64(), change: .Grew })
+        } else if k > 0 {
+            own[parents[k]] += own[k]
+        }
+    }
+    out.sort_by({ a, b => b.bytes.cmp(a.bytes) })
+    out
+}
+
+pub fn size_of(x: i64) -> u64 { if x < 0 { (0 - x).to_u64() } else { x.to_u64() } }
+
+/// `1.5 GB`, rounded down to one decimal.
+pub fn show_size(bytes: u64) -> str {
+    let units = ["KB", "MB", "GB", "TB"]
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    let i: u64 = 0
+    while i < 3 && bytes / unit >= 1024 {
+        unit *= 1024
+        i += 1
+    }
+    "${bytes / unit}.${bytes % unit * 10 / unit} ${units[i]}"
+}
+
+pub fn signed(x: i64) -> str { if x < 0 { "-${show_size(size_of(x))}" } else { "+${show_size(size_of(x))}" } }
+
+fn pad(s: str, width: u64) -> str {
+    let out = ""
+    if s.len() < width { for _ in 0..width - s.len() { out.push(" ") } }
+    out.push(s)
+    out
+}
+
+pub fn summary(s: Scan, ms: u64) -> str {
+    let bytes: u64 = 0
+    let files: u64 = 0
+    let bad: u64 = 0
+    for n in s.nodes {
+        bytes += n.own
+        files += n.files
+        if n.state != .Ok { bad += 1 }
+    }
+    let out = "${show_size(bytes)} in $files files and ${s.nodes.len()} folders (${ms / 1000}.${ms % 1000 / 100}s)\n"
+    if bad > 0 { out.push("$bad folders could not be fully read, so they are left out of comparisons.\n") }
+    out
+}
+
+pub fn report(d: Diff, root: str, top: u64) -> str {
+    let out = "\nTotal change since the last scan: ${signed(d.total)}\n"
+    let hidden = d.small
+    for i in 0..d.rows.len() {
+        if i >= top {
+            hidden += d.rows[i].bytes
+            continue
+        }
+        let r = d.rows[i]
+        let note = match r.change { .New => "  (new)", .Gone => "  (deleted)", _ => "" }
+        out.push("${pad(signed(r.bytes), 11)}  $root${r.path}$note\n")
+    }
+    if d.rows.len() == 0 { out.push("No folder changed enough to show.\n") }
+    if hidden != 0 { out.push("${pad(signed(hidden), 11)}  everything else\n") }
+    out
+}
