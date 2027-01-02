@@ -3,8 +3,8 @@ namespace diskwindow
 
 /// Changes smaller than this are left out of the list.
 const MIN_CHANGE: u64 = 10 * diskdiff.MB
-/// Folders smaller than this are left out of the biggest list.
-const MIN_BIG: u64 = 1024 * diskdiff.MB
+/// Folders smaller than this are added up in the folder they are in.
+const MIN_SIZE: u64 = diskdiff.MB
 /// Folders read between two looks at whether to stop.
 const BATCH: u64 = 512
 
@@ -23,7 +23,9 @@ pub struct Report {
     pub since: str = ""
     pub change: i64 = 0
     pub changes: Vec<diskdiff.Row> = []
-    pub big: Vec<diskdiff.Row> = []
+    /// The same changes, and all sizes, grouped under the folders they are in.
+    pub grown: diskdiff.Tree = diskdiff.Tree {}
+    pub sizes: diskdiff.Tree = diskdiff.Tree {}
     /// Bytes counted in files, and the folders that could not be fully read.
     pub counted: u64 = 0
     pub locked: Vec<str> = []
@@ -114,6 +116,7 @@ fn finish(root: str, now: diskdiff.Scan) -> Report needs { std.sys.Env, std.sys.
 fn compare(mut r: Report, before: diskdiff.Scan, now: diskdiff.Scan, from: diskdiff.Saved) needs { std.sys.Clock } {
     let d = diskdiff.diff(before, now, MIN_CHANGE)
     r.change = d.total
+    r.grown = diskdiff.tree_of_changes(d)
     r.changes = move d.rows
     r.since = when(from.at_ns)
     r.since_file = from.path.clone()
@@ -121,7 +124,7 @@ fn compare(mut r: Report, before: diskdiff.Scan, now: diskdiff.Scan, from: diskd
 
 /// Adds up one scan.
 fn weigh(mut r: Report, now: diskdiff.Scan) {
-    r.big = diskdiff.biggest(now, MIN_BIG)
+    r.sizes = diskdiff.tree_of(now, MIN_SIZE)
     for n in now.nodes {
         r.counted += n.own
         if n.state != .Ok { r.locked.push(n.path.clone()) }

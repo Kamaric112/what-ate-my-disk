@@ -30,6 +30,10 @@ const DRIVE_H: f32 = 58.0
 const ROW_H: f32 = 36.0
 const METER_W: f32 = 212.0
 const BAR_W: f32 = 84.0
+const INDENT: f32 = 18.0
+/// Around the block map, and the line under it that says what the pointer is on.
+const MAP_PAD: f32 = 12.0
+const STATUS_H: f32 = 30.0
 const SEG_W: f32 = 132.0
 
 fn rgb(hex: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(hex, 1.0)) }
@@ -52,13 +56,14 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     keys(a, mut v)
 }
 
-/// Arrows move, F5 scans, Escape stops, Ctrl+C copies.
+/// Arrows move, Backspace goes up, F5 scans, Escape stops, Ctrl+C copies.
 fn keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Up, ui.Mods {}, .Back)
     v.key(.Down, ui.Mods {}, .Next)
     v.key(.Left, ui.Mods {}, .View(0))
     v.key(.Right, ui.Mods {}, .View(1))
     // `cmd` is the Ctrl key on Windows.
+    v.key(.Backspace, ui.Mods {}, .Up)
     v.key(.Char { ch: 99 }, ui.Mods { cmd: true }, .Copy)
     if a.scanning() { v.key(.Escape, ui.Mods {}, .Stop) } else { v.key(.F { n: 5 }, ui.Mods {}, .ScanAll) }
 }
@@ -101,7 +106,7 @@ fn switcher(a: App, mut v: ui.View<Msg>) {
         }
         v.row("items", ui.Box.fill()) { mut v =>
             choice(mut v, "changed", "What changed", a.view == 0, .View(0))
-            choice(mut v, "big", "Biggest folders", a.view == 1, .View(1))
+            choice(mut v, "big", "What takes space", a.view == 1, .View(1))
         }
     }
 }
@@ -211,21 +216,28 @@ fn pane(a: App, mut v: ui.View<Msg>) {
     let about_st = words(mut v, 12.5, ui.FACE_REGULAR, if problem != "" { GREW } else { MUTED })
     v.col("pane", ui.Box { h: .Fill }) { mut v =>
         v.row("about", ui.Box { h: .Fixed { pt: 42.0 }, align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            if a.view == 1 && a.inside != "" { small_key(mut v, "up", "Up", 52.0, MUTED, .Up) }
             v.text_box("text", if problem != "" { problem } else { about(a) }, .Fill, .Fixed { pt: 18.0 }, about_st)
             if a.view == 0 && a.picked is .Some(i) { change_text(mut v, a.drives[i].report.change) }
             if a.can_copy() { copy_key(a, mut v) }
         }
         rows(a, mut v)
+        if a.view == 1 && a.lines.len() > 0 { block_map(a, mut v) }
     }
 }
 
-/// Copies what is on screen for a coding agent. Its width is fixed, so its answer moves nothing.
-fn copy_key(a: App, mut v: ui.View<Msg>) {
+/// A quiet button of a fixed width, so a change of words moves nothing.
+fn small_key(mut v: ui.View<Msg>, name: str, text: str, w: f32, color: u32, msg: Msg) {
     let st = v.style(ui.Style {
-        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: rgb(if a.copy_note == "" { MUTED } else { TEXT }), hover_color: rgb(TEXT)
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center), color: rgb(color), hover_color: rgb(TEXT)
         radius: 7.0, bg: rgb(TRAY), hover_bg: rgb(KEY), pressed_bg: rgb(HOVER), border_w: 1.0, border: rgb(0x343434)
     })
-    v.button_box("copy", if a.copy_note == "" { "Copy for agent" } else { a.copy_note.clone() }, .Fixed { pt: 122.0 }, .Fixed { pt: 28.0 }, st, .Copy)
+    v.button_box(name, text, .Fixed { pt: w }, .Fixed { pt: 28.0 }, st, msg)
+}
+
+/// Copies what is on screen for a coding agent.
+fn copy_key(a: App, mut v: ui.View<Msg>) {
+    if a.copy_note == "" { small_key(mut v, "copy", "Copy for agent", 122.0, MUTED, .Copy) } else { small_key(mut v, "copy", a.copy_note, 122.0, TEXT, .Copy) }
 }
 
 /// The first problem among the drives on screen.
@@ -243,11 +255,14 @@ fn about(a: App) -> str {
     if a.picked is .Some(i) {
         let r = a.drives[i].report
         if r.scanned == "" { return "Not scanned yet" }
-        if a.view == 1 { return "Folders of 1 GB or more, scanned ${r.scanned}" }
+        if a.view == 1 {
+            let s = Spot { drive: i, node: a.at, part: .Folder }
+            return if a.inside == "" { "Scanned ${r.scanned}" } else { "${shorten(a.path_of(s), 70)}   ${diskdiff.show_size(a.size_at(s))}" }
+        }
         if r.since == "" { return "First scanned ${r.scanned}" }
         return "From ${r.since} to ${r.scanned}"
     }
-    if a.view == 1 { "Folders of 1 GB or more" } else { "Between the last two scans of each drive" }
+    if a.view == 1 { "Each folder with everything inside it" } else { "Between the last two scans of each drive" }
 }
 
 fn rows(a: App, mut v: ui.View<Msg>) {
@@ -262,41 +277,47 @@ fn rows(a: App, mut v: ui.View<Msg>) {
         }
         return
     }
-    let most = diskdiff.size_of(a.lines[0].bytes)
     let row = v.style(ui.Style { radius: 6.0, bg: rgb(TRAY), hover_bg: rgb(HOVER), pressed_bg: rgb(LIFT), clip_children: true })
     let name = words(mut v, 13.5, ui.FACE_MEDIUM, TEXT)
-    let place = words(mut v, 13.0, ui.FACE_REGULAR, FAINT)
+    let loose = words(mut v, 13.5, ui.FACE_REGULAR, FAINT)
     let tag = words(mut v, 12.0, ui.FACE_REGULAR, MUTED)
-    let clip = v.style(ui.Style { clip_children: true })
+    let arrow = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: rgb(FAINT) })
     let number = ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Right)
     let amount = [v.style(ui.Style { font: number, color: rgb(TEXT) }), v.style(ui.Style { font: number, color: rgb(GREW) }), v.style(ui.Style { font: number, color: rgb(SHRANK) })]
     let bar = [
-        v.style(ui.Style { corners: .Capsule, bg: rgb(FILL), transition: swift() })
-        v.style(ui.Style { corners: .Capsule, bg: rgb(GREW), transition: swift() })
-        v.style(ui.Style { corners: .Capsule, bg: rgb(SHRANK), transition: swift() })
+        v.style(ui.Style { corners: .Capsule, bg: rgb(FILL) })
+        v.style(ui.Style { corners: .Capsule, bg: rgb(GREW) })
+        v.style(ui.Style { corners: .Capsule, bg: rgb(SHRANK) })
     ]
+    // Shown only while the pointer is on its row.
+    let show = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), color: rgb(MUTED), hover_color: rgb(TEXT), radius: 6.0
+        bg: rgb(KEY), hover_bg: rgb(KEY_HOVER), pressed_bg: rgb(KEY), opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true
+    })
     v.scroll(list_key, ui.Box { h: .Fill, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 6.0 }, style: fade }) { mut v =>
         for i in 0..a.lines.len() {
             let l = a.lines[i]
             let look: u64 = if a.view == 1 { 0 } else if l.bytes > 0 { 1 } else { 2 }
             v.row_ix(i, ui.Box { h: .Fixed { pt: ROW_H }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0), style: row }) { mut v =>
-                v.text_box("amount", if a.view == 1 { diskdiff.show_size(l.bytes.to_u64()) } else { diskdiff.signed(l.bytes) }, .Fixed { pt: 76.0 }, .Hug, amount[look])
+                v.text_box("amount", if a.view == 1 { diskdiff.show_size(diskdiff.size_of(l.bytes)) } else { diskdiff.signed(l.bytes) }, .Fixed { pt: 76.0 }, .Hug, amount[look])
                 v.row("track", ui.Box { w: .Fixed { pt: BAR_W }, h: .Fixed { pt: 4.0 } }) { mut v =>
-                    let w = BAR_W * share(diskdiff.size_of(l.bytes), most)
+                    let w = BAR_W * share(diskdiff.size_of(l.bytes), l.of)
                     v.rect("bar", ui.Box { w: .Fixed { pt: if w < 4.0 { 4.0 } else { w } }, h: .Fill, style: bar[look] })
-                    v.spring_size()
                 }
-                v.row("where", ui.Box { h: .Fill, align: .Center, gap: 10.0, style: clip }) { mut v =>
-                    let short = shorten(l.name, 44)
-                    v.text("name", short, name)
-                    // One line's height, so a long path ends in an ellipsis instead of wrapping.
-                    v.text_box("place", shorten(l.place, 84 - short.len()), .Fill, .Fixed { pt: 18.0 }, place)
+                v.row("where", ui.Box { h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    v.spacer("in", .Fixed { pt: l.depth.to_f32() * INDENT }, .Fill)
+                    v.text_box("arrow", if !l.parts { "" } else if l.open { "▾" } else { "▸" }, .Fixed { pt: 16.0 }, .Hug, arrow)
+                    // One line's height, so a long name ends in an ellipsis instead of wrapping.
+                    v.text_box("name", shorten(l.name, 60), .Fill, .Fixed { pt: 19.0 }, if l.spot.part == .Folder { name } else { loose })
                 }
                 if a.view == 0 && l.change == .New { v.text("tag", "New", tag) }
                 if a.view == 0 && l.change == .Gone { v.text("tag", "Deleted", tag) }
+                v.button_box("show", "Open", .Fixed { pt: 52.0 }, .Fixed { pt: 24.0 }, show, .Open(i))
+                v.describe_click_label("Show in Explorer")
             }
-            v.on_click(.Open(i))
-            v.describe_click_label("Show in Explorer")
+            v.on_click(.Toggle(i))
+            v.on_right_click(.Open(i))
+            v.describe_click_label(if !l.parts { "Show in Explorer" } else if l.open { "Close" } else { "Open" })
         }
     }
 }
@@ -311,7 +332,7 @@ fn empty_text(a: App) -> (str, str) {
         if a.drives[i].report.since != "" { compared = true }
     }
     if !scanned { return ("Nothing scanned yet", "Scanning only reads folder sizes. Your files are never changed.") }
-    if a.view == 1 { return ("No big folders", "No folder here holds 1 GB or more.") }
+    if a.view == 1 { return ("Nothing here", "There is nothing in this folder.") }
     if compared { return ("Nothing big changed", "No folder changed by 10 MB or more.") }
     ("Nothing to compare yet", "Scan again in a few days to see what grew.")
 }
@@ -324,4 +345,105 @@ fn shorten(s: str, max: u64) -> str {
     let tail = s.len() - (max - max / 3)
     while !s.is_char_boundary(tail) { tail += 1 }
     "${s[0..head]}…${s[tail..s.len()]}"
+}
+
+/// Colours for the biggest folders of a drive, in turn. Any further ones are grey.
+const HUES: [u32; 8] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263]
+const OTHER: u32 = 0x8a8a8a
+
+/// The block map, filling the lower half of the pane, and a line on what the pointer is on.
+fn block_map(a: App, mut v: ui.View<Msg>) {
+    let w = v.width() - 16.0 - 2.0 - SIDE_W - 1.0 - MAP_PAD * 2.0
+    let h = (v.height() - 50.0 - 8.0 - 2.0 - 42.0) * 0.52 - STATUS_H - 10.0
+    if w < 80.0 || h < 60.0 { return }
+    let blocks = a.blocks(w, h)
+    let status = words(mut v, 12.5, ui.FACE_REGULAR, if a.hover is .None { FAINT } else { TEXT })
+    let line = v.style(ui.Style { bg: rgb(EDGE) })
+    v.col("map-side", ui.Box { pad: ui.Insets { left: MAP_PAD, top: 0.0, right: MAP_PAD, bottom: 0.0 } }) { mut v =>
+        v.rect("map-line", ui.Box { h: .Fixed { pt: 1.0 }, style: line })
+        v.spacer("map-gap", .Fill, .Fixed { pt: 9.0 })
+        v.stack("map", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => paint(a, blocks, mut v) }
+        v.on_input { move e =>
+            let under = block_at(blocks, e.x, e.y)
+            match e.kind {
+                .Move => {
+                    let spot: Option<Spot> = if under is .Some(b) { .Some(b.spot) } else { .None }
+                    if spot == a.hover { .Pass } else { .Send(.Hover(spot)) }
+                }
+                .Leave => if a.hover is .None { .Pass } else { .Send(.Hover(.None)) }
+                .Down { button, .. } => if under is .Some(b) { if button == .Right { .Send(.Show(b.spot)) } else { .Send(.Into(Spot { drive: b.spot.drive, node: b.into, part: .Folder })) } } else { .Pass }
+                _ => .Pass
+            }
+        }
+        v.describe_image("Block map. Everything in it is also in the list above.")
+        v.row("status", ui.Box { h: .Fixed { pt: STATUS_H }, align: .Center }) { mut v =>
+            v.text_box("text", hover_text(a), .Fill, .Fixed { pt: 18.0 }, status)
+        }
+    }
+}
+
+fn hover_text(a: App) -> str {
+    if a.hover is .Some(s) {
+        let size = a.size_at(s)
+        let whole = a.size_at(Spot { drive: s.drive, node: 0, part: .Folder })
+        let what = match s.part { .Folder => "", .Files => "files in ", .Small => "smaller folders in " }
+        let percent = if whole == 0 { 0u64 } else { size * 100 / whole }
+        return "${diskdiff.show_size(size)}   ${if percent == 0 { "under 1" } else { "$percent" }}% of ${letter(a.drives[s.drive])}:   $what${shorten(a.path_of(s), 90)}"
+    }
+    "Click a block to go inside it. Right-click shows it in Explorer."
+}
+
+fn hue_of(a: App, b: Block) -> u32 { if a.picked is .None { TILES[b.hue.to_u64() % 6] } else if b.hue < 8 { HUES[b.hue.to_u64()] } else { OTHER } }
+
+fn paint(a: App, blocks: Vec<Block>, mut v: ui.View<Msg>) {
+    let tray = ui.Color.from_rgb(TRAY, 1.0)
+    let ink = ui.Color.from_rgb(TEXT, 1.0)
+    for b in blocks {
+        // Deeper groups are a little lighter, and a block with nothing drawn on it is the brightest.
+        let strength = if b.spot.part != .Folder { 0.34 } else if !b.group { 0.52 } else if b.depth > 3 { 0.32 } else { 0.16 + b.depth.to_f32() * 0.04 }
+        let fill = ui.Color.mix_srgb(tray, ui.Color.from_rgb(hue_of(a, b), 1.0), strength)
+        let at = ui.Rect.new(b.at.x + 0.5, b.at.y + 0.5, positive(b.at.w - 1.0), positive(b.at.h - 1.0))
+        let _ = v.paint_rect(ui.PaintRect { at, fill, radius: if at.w > 12.0 && at.h > 12.0 { 3.0 } else { 0.0 } })
+        if at.w < 36.0 || at.h < 15.0 { continue }
+        let d = a.drives[b.spot.drive]
+        let name = match b.spot.part {
+            .Files => "Files"
+            .Small => "Smaller folders"
+            .Folder => if b.spot.node == 0 { letter(d) } else { d.report.sizes.nodes[b.spot.node].name.clone() }
+        }
+        if b.spot.part == .Folder && b.spot.node == 0 { name = if d.label == "" { "$name:" } else { "$name:  ${d.label}" } }
+        let size = diskdiff.show_size(a.size_at(b.spot))
+        let line = ui.Rect.new(at.x + 5.0, at.y + 1.0, at.w - 8.0, 15.0)
+        let small = font(11.0, ui.FACE_MEDIUM)
+        if b.group {
+            let both = "$name   $size"
+            let _ = v.paint_text(fit(mut v, if v.measure_text(both, small) <= line.w { both } else { name }, small, line.w), ui.PaintText { at: line, color: ink, font: small })
+        } else {
+            let _ = v.paint_text(fit(mut v, name, small, line.w), ui.PaintText { at: line, color: ink, font: small })
+            let plain = font(11.0, ui.FACE_REGULAR)
+            if at.h >= 32.0 && v.measure_text(size, plain) <= line.w {
+                let _ = v.paint_text(size, ui.PaintText { at: ui.Rect.new(line.x, line.y + 14.0, line.w, 15.0), color: ui.Color.from_rgb(TEXT, 0.72), font: plain })
+            }
+        }
+    }
+    if a.hover is .Some(s) {
+        for b in blocks {
+            if b.spot == s { let _ = v.paint_rect(ui.PaintRect { at: b.at, fill: ui.Color.from_rgb(0xffffff, 0.08), radius: 3.0, border_w: 1.5, border_color: ink }) }
+        }
+    }
+}
+
+fn positive(x: f32) -> f32 { if x < 0.0 { 0.0 } else { x } }
+
+/// As much of the start of `s` as fits in `w` points.
+fn fit(mut v: ui.View<Msg>, s: str, f: ui.Font, w: f32) -> str {
+    if v.measure_text(s, f) <= w { return s.clone() }
+    let end = s.len()
+    while end > 0 {
+        end -= 1
+        while !s.is_char_boundary(end) { end -= 1 }
+        let cut = "${s[0..end]}…"
+        if v.measure_text(cut, f) <= w { return if end < 2 { "" } else { cut } }
+    }
+    ""
 }

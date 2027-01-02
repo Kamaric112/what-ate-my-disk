@@ -16,7 +16,7 @@ const SHOW_NORMAL: i32 = 1
 fn turn_window(mut r: ui.app.Runner<ui.app.Main, Msg>, mut a: App) -> bool needs { ui.WindowHost } {
     let spec = ui.app.WindowSpec {
         kind: .Standard { initial_size: ui.Size { w: 1000.0, h: 680.0 }, min: .Some(ui.Size { w: 760.0, h: 440.0 }) }
-        capacity: 2048
+        capacity: 4096
     }
     r.next(
         mut a,

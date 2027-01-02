@@ -2,10 +2,12 @@
 /// slow work goes out through `jobs` and comes back as `News`.
 namespace diskwindow
 
-const MAX_ROWS: u64 = 100
+/// Most rows for one folder, and for the whole list.
+const MAX_KIDS: u64 = 60
+const MAX_ROWS: u64 = 240
 
 @derive(Copy, Eq, Show)
-pub enum Msg { ScanAll, Scan(u64), Stop, Pick(u64), All, Next, Back, View(u64), Open(u64), Copy, CopyShown(u64) }
+pub enum Msg { ScanAll, Scan(u64), Stop, Pick(u64), All, Next, Back, View(u64), Toggle(u64), Open(u64), Into(Spot), Show(Spot), Hover(Option<Spot>), Up, Copy, CopyShown(u64) }
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Opening, Idle, Waiting, Reading, Comparing }
@@ -21,9 +23,22 @@ pub struct Drive {
     pub report: Report = Report {}
 }
 
-/// One row on screen. `path` is the folder a click opens.
+/// One row on screen. `path` is the folder it shows in Explorer.
 @derive(Eq, Show)
-pub struct Line { pub name: str, pub place: str, pub path: str, pub bytes: i64, pub change: diskdiff.Change }
+pub struct Line {
+    pub spot: Spot
+    pub name: str
+    pub path: str
+    pub bytes: i64
+    /// What a full bar stands for among the rows of the same folder.
+    pub of: u64
+    /// How many folders on screen it is in.
+    pub depth: u64
+    /// Whether it can be opened to show what is inside, and whether it is.
+    pub parts: bool
+    pub open: bool
+    pub change: diskdiff.Change
+}
 
 pub struct App {
     pub drives: Vec<Drive>
@@ -33,9 +48,16 @@ pub struct App {
     /// Goes up when the person stops a scan. Older jobs and their news are then ignored.
     pub turn: u64 = 0
     pub picked: Option<u64> = .None
-    /// 0 shows changes, 1 shows the biggest folders.
+    /// 0 shows changes, 1 shows sizes and the block map.
     pub view: u64 = 0
     pub lines: Vec<Line> = []
+    /// Folders and drives the person opened or closed.
+    pub flipped: Set<str> = Set.new()
+    /// The folder of the picked drive whose sizes are on screen, and where it is in the tree.
+    pub inside: str = ""
+    pub at: u64 = 0
+    /// What the pointer is on in the block map.
+    pub hover: Option<Spot> = .None
     /// Text to put on the clipboard, how that went, and how many times it was asked for.
     pub copy: Option<str> = .None
     pub copy_note: str = ""
@@ -70,11 +92,46 @@ pub fn App.update(mut a: App, msg: Msg) {
                 if a.drives[i].phase == .Opening { a.send(i, false) } else { a.drives[i].phase = .Idle }
             }
         }
-        .Pick(i) => a.picked = .Some(i)
+        .Pick(i) => {
+            a.picked = .Some(i)
+            a.inside = ""
+        }
         .All => a.picked = .None
-        .Next => a.picked = match a.picked { .None => if n > 0 { .Some(0) } else { .None }, .Some(i) => .Some(if i + 1 < n { i + 1 } else { i }) }
-        .Back => a.picked = match a.picked { .None => .None, .Some(i) => if i == 0 { .None } else { .Some(i - 1) } }
+        .Next => {
+            a.picked = match a.picked { .None => if n > 0 { .Some(0) } else { .None }, .Some(i) => .Some(if i + 1 < n { i + 1 } else { i }) }
+            a.inside = ""
+        }
+        .Back => {
+            a.picked = match a.picked { .None => .None, .Some(i) => if i == 0 { .None } else { .Some(i - 1) } }
+            a.inside = ""
+        }
         .View(i) => a.view = i
+        .Toggle(i) => {
+            if i >= a.lines.len() { return }
+            let s = a.lines[i].spot
+            if !a.lines[i].parts {
+                a.open = .Some(a.lines[i].path.clone())
+                return
+            }
+            a.toggle(s.drive, s.node)
+        }
+        .Into(s) => {
+            // Going into a folder with nothing but files would show no more than its block does.
+            let b = a.drives[s.drive].report.sizes.nodes[s.node]
+            if s.part != .Folder || (b.kids.len() == 0 && b.small_count == 0) { return }
+            let path = b.path.clone()
+            a.picked = .Some(s.drive)
+            a.inside = move path
+        }
+        .Up => if a.inside != "" { a.inside = diskdiff.parent_path(a.inside).clone() } else { a.picked = .None }
+        .Show(s) => {
+            a.open = .Some(a.path_of(s))
+            return
+        }
+        .Hover(s) => {
+            a.hover = s
+            return
+        }
         .Open(i) => {
             if i < a.lines.len() { a.open = .Some(a.lines[i].path.clone()) }
             return
@@ -123,26 +180,129 @@ pub fn App.hear(mut a: App, move news: News) {
     }
 }
 
-/// Rebuilds the rows on screen: one drive's, or all drives' together.
+/// Rebuilds the rows on screen: one drive's, or every drive with its own rows under it.
 fn App.refresh(mut a: App) {
-    a.lines.clear()
-    for i in 0..a.drives.len() {
-        if a.picked is .Some(p) && p != i { continue }
-        let d = a.drives[i]
-        for r in (if a.view == 0 { d.report.changes } else { d.report.big }) {
-            let (place, name) = split_path(d.root, r.path)
-            // A deleted folder can't be opened, so its click shows where it was.
-            let path = if r.change == .Gone { place.clone() } else { "${d.root}${r.path}" }
-            a.lines.push(Line { name, place, path, bytes: r.bytes, change: r.change })
+    a.find_inside()
+    a.hover = .None
+    let out: Vec<Line> = []
+    if a.picked is .Some(i) {
+        if a.tree(i).nodes.len() > 0 { add_kids(a, i, if a.view == 1 { a.at } else { 0 }, 0, mut out) }
+    } else {
+        let order: Vec<u64> = []
+        let most: u64 = 0
+        for i in 0..a.drives.len() {
+            let t = a.tree(i)
+            if t.nodes.len() == 0 || t.nodes[0].bytes == 0 && t.nodes[0].kids.len() == 0 { continue }
+            order.push(i)
+            let size = diskdiff.size_of(t.nodes[0].bytes)
+            if size > most { most = size }
         }
+        order.sort_by({ x, y => diskdiff.size_of(a.tree(y).nodes[0].bytes).cmp(diskdiff.size_of(a.tree(x).nodes[0].bytes)) })
+        for i in order { add_folder(a, i, 0, 0, most, mut out) }
     }
-    a.lines.sort_by({ x, y => diskdiff.size_of(y.bytes).cmp(diskdiff.size_of(x.bytes)) })
-    a.lines.truncate(MAX_ROWS)
+    a.lines = move out
 }
 
-/// A folder's location and its own name. The drive itself is named as its loose files.
+/// The tree behind the list on screen.
+fn App.tree(a: App, i: u64) -> view diskdiff.Tree from { a } { if a.view == 0 { a.drives[i].report.grown } else { a.drives[i].report.sizes } }
+
+/// Finds the folder the person went into again, since a new scan moves it or may have lost it.
+fn App.find_inside(mut a: App) {
+    a.at = 0
+    if a.inside == "" { return }
+    if a.picked is .Some(i) {
+        let nodes = a.drives[i].report.sizes.nodes
+        for k in 0..nodes.len() {
+            if nodes[k].path == a.inside {
+                a.at = k
+                return
+            }
+        }
+    }
+    a.inside = ""
+}
+
+/// What a folder is remembered by once opened or closed.
+fn App.key(a: App, i: u64, path: str) -> str { "${a.view}${a.drives[i].root}$path" }
+
+/// Among changes, drives start open. All else starts closed.
+fn App.starts_open(a: App, node: u64) -> bool { a.view == 0 && node == 0 }
+
+fn App.is_open(a: App, i: u64, node: u64) -> bool {
+    a.flipped.contains(a.key(i, a.tree(i).nodes[node].path)) != a.starts_open(node)
+}
+
+/// Opens or closes a folder. Opening goes on down for as long as one folder holds nearly all of it.
+fn App.toggle(mut a: App, i: u64, node: u64) {
+    let key = a.key(i, a.tree(i).nodes[node].path)
+    if a.is_open(i, node) != a.starts_open(node) {
+        let _ = a.flipped.remove(key)
+    } else {
+        let _ = a.flipped.insert(key)
+    }
+    let k = node
+    while a.is_open(i, k) {
+        let b = a.tree(i).nodes[k]
+        if b.kids.len() == 0 { break }
+        let kid = b.kids[0]
+        if diskdiff.size_of(a.tree(i).nodes[kid].bytes) * 10 < diskdiff.size_of(b.bytes) * 9 { break }
+        if a.is_open(i, kid) || a.tree(i).nodes[kid].kids.len() == 0 { break }
+        let _ = a.flipped.insert(a.key(i, a.tree(i).nodes[kid].path))
+        k = kid
+    }
+}
+
+fn add_folder(a: App, i: u64, node: u64, depth: u64, of: u64, mut out: Vec<Line>) {
+    let d = a.drives[i]
+    let b = a.tree(i).nodes[node]
+    let parts = b.kids.len() > 0 || b.small_count > 0
+    // A deleted folder can't be opened in Explorer, so that shows where it was.
+    let path = if b.change == .Gone { split_path(d.root, b.path).0 } else { "${d.root}${b.path}" }
+    let name = if node == 0 { "${d.root[0..d.root.len() - 1]}${if d.label == "" { "" } else { "  ${d.label}" }}" } else { b.name.clone() }
+    let open = parts && a.is_open(i, node)
+    out.push(Line { spot: Spot { drive: i, node, part: .Folder }, name, path, bytes: b.bytes, of, depth, parts, open, change: b.change })
+    if open { add_kids(a, i, node, depth + 1, mut out) }
+}
+
+/// The rows for what is in a folder, biggest first. The smallest folders end up in one row.
+fn add_kids(a: App, i: u64, node: u64, depth: u64, mut out: Vec<Line>) {
+    let d = a.drives[i]
+    let b = a.tree(i).nodes[node]
+    let of = diskdiff.size_of(b.bytes)
+    if a.view == 0 && b.kids.len() > 0 {
+        // Growth and shrinking can cancel out, so a folder's own change is no measure here.
+        of = diskdiff.size_of(a.tree(i).nodes[b.kids[0]].bytes)
+    }
+    let own = Line {
+        spot: Spot { drive: i, node, part: .Files }, name: if a.view == 0 { "Smaller changes in here" } else { "Files in this folder" }
+        path: "${d.root}${b.path}", bytes: b.own, of, depth, parts: false, open: false, change: .Grew
+    }
+    let told = b.own == 0
+    let rest = b.small
+    let rest_count = b.small_count
+    for at in 0..b.kids.len() {
+        let kid = b.kids[at]
+        let bytes = a.tree(i).nodes[kid].bytes
+        if at >= MAX_KIDS || out.len() >= MAX_ROWS {
+            rest += bytes
+            rest_count += 1
+            continue
+        }
+        if !told && diskdiff.size_of(own.bytes) > diskdiff.size_of(bytes) {
+            out.push(own.clone())
+            told = true
+        }
+        add_folder(a, i, kid, depth, of, mut out)
+    }
+    if !told { out.push(move own) }
+    if rest_count > 0 {
+        let name = "$rest_count smaller folder${if rest_count == 1 { "" } else { "s" }}"
+        out.push(Line { spot: Spot { drive: i, node, part: .Small }, name, path: "${d.root}${b.path}", bytes: rest, of, depth, parts: false, open: false, change: .Grew })
+    }
+}
+
+/// A folder's location and its own name.
 fn split_path(root: str, path: str) -> (str, str) {
-    if path == "" { return (root.clone(), "Files directly on ${root[0..root.len() - 1]}") }
     let at = path.len()
     while at > 0 {
         at -= 1
@@ -150,4 +310,11 @@ fn split_path(root: str, path: str) -> (str, str) {
         if b == '\\' || b == '/' { return ("$root${path[0..at]}", path[at + 1..path.len()].clone()) }
     }
     (root.clone(), path.clone())
+}
+
+/// The full path of a spot, and its size.
+pub fn App.path_of(a: App, s: Spot) -> str { "${a.drives[s.drive].root}${a.drives[s.drive].report.sizes.nodes[s.node].path}" }
+pub fn App.size_at(a: App, s: Spot) -> u64 {
+    let b = a.drives[s.drive].report.sizes.nodes[s.node]
+    diskdiff.size_of(match s.part { .Folder => b.bytes, .Files => b.own, .Small => b.small })
 }
