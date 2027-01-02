@@ -1,0 +1,102 @@
+/// Folders grouped under their parents, each with the total of everything inside it.
+namespace diskdiff
+
+/// `bytes` is the whole folder: `own`, `small`, and every folder in `kids`.
+@derive(Eq, Show)
+pub struct Branch {
+    pub path: str
+    pub name: str
+    pub bytes: i64
+    /// What sits directly in this folder.
+    pub own: i64
+    /// Folders too small to be listed, together.
+    pub small: i64 = 0
+    pub small_count: u64 = 0
+    /// Where the folders inside are in the tree, biggest first.
+    pub kids: Vec<u64> = []
+    pub change: Change = .Grew
+}
+
+/// Each folder comes after the one it is in. The first is the root itself.
+@derive(Eq, Show)
+pub struct Tree { pub nodes: Vec<Branch> = [] }
+
+/// The last part of `path`.
+fn name_of(path: str) -> str {
+    let up = parent_path(path)
+    if up == "" { path.clone() } else { path[up.len() + 1..path.len()].clone() }
+}
+
+fn Tree.sort(mut t: Tree) {
+    for k in 0..t.nodes.len() {
+        let kids = std.mem.replace(mut t.nodes[k].kids, [])
+        kids.sort_by({ a, b => size_of(t.nodes[b].bytes).cmp(size_of(t.nodes[a].bytes)) })
+        t.nodes[k].kids = move kids
+    }
+}
+
+/// The folders of one scan that hold at least `min` bytes in all. Smaller ones are added up in the
+/// folder they are in.
+pub fn tree_of(s: Scan, min: u64) -> Tree {
+    let at: Map<str, u64> = Map.new()
+    let ups: Vec<u64> = []
+    let total: Vec<u64> = []
+    for i in 0..s.nodes.len() {
+        ups.push(at.lookup(parent_path(s.nodes[i].path)) ?? 0)
+        at.insert(s.nodes[i].path.clone(), i)
+        total.push(s.nodes[i].own)
+    }
+    // Parents come before children, so walking backwards finishes every child first.
+    for back in 0..total.len() {
+        let k = total.len() - 1 - back
+        if k > 0 { total[ups[k]] += total[k] }
+    }
+    let t = Tree {}
+    let place: Vec<u64> = Vec.filled(total.len(), 0)
+    for k in 0..total.len() {
+        let up = ups[k]
+        if k == 0 || total[k] >= min {
+            let here = t.nodes.len()
+            place[k] = here
+            let path = s.nodes[k].path.clone()
+            t.nodes.push(Branch { name: name_of(path), path, bytes: total[k].to_i64(), own: s.nodes[k].own.to_i64() })
+            if k > 0 { t.nodes[place[up]].kids.push(here) }
+        } else if total[up] >= min || up == 0 {
+            t.nodes[place[up]].small += total[k].to_i64()
+            if total[k] > 0 { t.nodes[place[up]].small_count += 1 }
+        }
+    }
+    t.sort()
+    t
+}
+
+/// The folder at `path`, added together with the folders it is in if need be.
+fn Tree.place(mut t: Tree, mut at: Map<str, u64>, path: str) -> u64 {
+    if at.lookup(path) is .Some(k) { return k }
+    let up = t.place(mut at, parent_path(path).clone())
+    let here = t.nodes.len()
+    t.nodes.push(Branch { path: path.clone(), name: name_of(path), bytes: 0, own: 0 })
+    t.nodes[up].kids.push(here)
+    at.insert(path.clone(), here)
+    here
+}
+
+/// The rows of a comparison under the folders they are in.
+pub fn tree_of_changes(d: Diff) -> Tree {
+    let t = Tree { nodes: [Branch { path: "", name: "", bytes: 0, own: d.small }] }
+    let at: Map<str, u64> = Map.new()
+    at.insert("", 0)
+    for r in d.rows {
+        let k = t.place(mut at, r.path)
+        t.nodes[k].own += r.bytes
+        t.nodes[k].change = r.change
+    }
+    for back in 0..t.nodes.len() {
+        let k = t.nodes.len() - 1 - back
+        let sum = t.nodes[k].own
+        for kid in t.nodes[k].kids { sum += t.nodes[kid].bytes }
+        t.nodes[k].bytes = sum
+    }
+    t.sort()
+    t
+}

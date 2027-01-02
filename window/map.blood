@@ -1,0 +1,136 @@
+/// The block map: every folder is a block whose area is its size, drawn inside its parent's block.
+namespace diskwindow
+
+const MAX_BLOCKS: u64 = 700
+/// Blocks that would cover less than this many square points are left out.
+const MIN_AREA: f32 = 14.0
+/// A folder's block shows what is inside it from this size on.
+const GROUP_W: f32 = 54.0
+const GROUP_H: f32 = 44.0
+const HEAD_H: f32 = 17.0
+const EDGE_W: f32 = 3.0
+
+/// A folder, or what is in it without folders of its own here.
+@derive(Copy, Eq, Show)
+pub enum Part { Folder, Files, Small }
+
+/// One thing with a size: part `part` of folder `node` of drive `drive`'s tree.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub drive: u64, pub node: u64, pub part: Part }
+
+/// `into` is where a click on the block goes: the folder one level down from the one on screen.
+/// `hue` counts those same folders, biggest first. `group` blocks have others drawn on them.
+@derive(Copy)
+pub struct Block { pub at: ui.Rect, pub spot: Spot, pub into: u64, pub hue: u32, pub depth: u32, pub group: bool }
+
+@derive(Copy)
+struct Item { spot: Spot, bytes: i64 }
+
+/// The blocks that fill `w` by `h` points, each after the one it is drawn on.
+pub fn App.blocks(a: App, w: f32, h: f32) -> Vec<Block> {
+    let items: Vec<Item> = []
+    let whole: i64 = 0
+    if a.picked is .Some(i) {
+        if a.drives[i].report.sizes.nodes.len() == 0 { return [] }
+        items = parts_of(a, i, a.at)
+        whole = a.drives[i].report.sizes.nodes[a.at].bytes
+    } else {
+        for i in 0..a.drives.len() {
+            let t = a.drives[i].report.sizes
+            if t.nodes.len() == 0 { continue }
+            items.push(Item { spot: Spot { drive: i, node: 0, part: .Folder }, bytes: t.nodes[0].bytes })
+            whole += t.nodes[0].bytes
+        }
+        items.sort_by({ x, y => y.bytes.cmp(x.bytes) })
+    }
+    let out: Vec<Block> = []
+    let rects = tile(items, whole, ui.Rect.new(0.0, 0.0, w, h))
+    for k in 0..rects.len() {
+        // A drive keeps the colour it has in the side list.
+        let hue = if a.picked is .None { items[k].spot.drive } else { k }
+        put(a, items[k].spot, rects[k], Block { at: rects[k], spot: items[k].spot, into: items[k].spot.node, hue: hue.to_u32(), depth: 0, group: false }, mut out)
+    }
+    out
+}
+
+/// What is in a folder, biggest first.
+fn parts_of(a: App, drive: u64, node: u64) -> Vec<Item> {
+    let b = a.drives[drive].report.sizes.nodes[node]
+    let out: Vec<Item> = []
+    for k in b.kids { out.push(Item { spot: Spot { drive, node: k, part: .Folder }, bytes: a.drives[drive].report.sizes.nodes[k].bytes }) }
+    for (part, bytes) in [(Part.Files, b.own), (Part.Small, b.small)] {
+        if bytes <= 0 { continue }
+        out.push(Item { spot: Spot { drive, node, part }, bytes })
+    }
+    out.sort_by({ x, y => y.bytes.cmp(x.bytes) })
+    out
+}
+
+/// Draws one block, and on it what is inside. `like` has what the blocks inside share.
+fn put(a: App, spot: Spot, at: ui.Rect, like: Block, mut out: Vec<Block>) {
+    if out.len() >= MAX_BLOCKS { return }
+    let b = a.drives[spot.drive].report.sizes.nodes[spot.node]
+    let group = spot.part == .Folder && (b.kids.len() > 0 || b.small_count > 0) && at.w >= GROUP_W && at.h >= GROUP_H
+    out.push(Block { at, spot, group, ..like })
+    if !group { return }
+    let inner = ui.Rect.new(at.x + EDGE_W, at.y + HEAD_H, at.w - EDGE_W * 2.0, at.h - HEAD_H - EDGE_W)
+    let items = parts_of(a, spot.drive, spot.node)
+    let rects = tile(items, b.bytes, inner)
+    for k in 0..rects.len() { put(a, items[k].spot, rects[k], Block { depth: like.depth + 1, ..like }, mut out) }
+}
+
+/// Splits `area` between `items`, which are biggest first and add up to `whole`, keeping every
+/// piece as close to square as it can. Stops at the first piece too small to draw.
+fn tile(items: Vec<Item>, whole: i64, area: ui.Rect) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    if whole <= 0 || area.w <= 0.0 || area.h <= 0.0 { return out }
+    let scale = area.w * area.h / whole.to_f32()
+    let n: u64 = 0
+    while n < items.len() && items[n].bytes.to_f32() * scale >= MIN_AREA { n += 1 }
+    let (x, y, w, h) = (area.x, area.y, area.w, area.h)
+    let i: u64 = 0
+    while i < n {
+        // Adds pieces to a strip along the shorter side for as long as that makes them squarer.
+        let side = if w < h { w } else { h }
+        let big = items[i].bytes.to_f32() * scale
+        let sum: f32 = 0.0
+        let worst: f32 = 1.0e30
+        let j = i
+        while j < n {
+            let s = items[j].bytes.to_f32() * scale
+            let all = sum + s
+            let long = side * side * big / (all * all)
+            let flat = all * all / (side * side * s)
+            let now = if long > flat { long } else { flat }
+            if now > worst { break }
+            worst = now
+            sum = all
+            j += 1
+        }
+        let deep = sum / side
+        let along: f32 = 0.0
+        for k in i..j {
+            let len = items[k].bytes.to_f32() * scale / deep
+            out.push(if w < h { ui.Rect.new(x + along, y, len, deep) } else { ui.Rect.new(x, y + along, deep, len) })
+            along += len
+        }
+        if w < h {
+            y += deep
+            h -= deep
+        } else {
+            x += deep
+            w -= deep
+        }
+        i = j
+    }
+    out
+}
+
+/// The topmost block under a point.
+fn block_at(blocks: Vec<Block>, x: f32, y: f32) -> Option<Block> {
+    for back in 0..blocks.len() {
+        let b = blocks[blocks.len() - 1 - back]
+        if x >= b.at.x && y >= b.at.y && x < b.at.x + b.at.w && y < b.at.y + b.at.h { return .Some(b) }
+    }
+    .None
+}

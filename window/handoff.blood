@@ -7,7 +7,7 @@ const MAX_LISTED: u64 = 40
 
 const ASK: str = "Made by \"What ate my disk?\", which only measures folders. Help me dig into this: what these folders are, why they are this big or changed, and what could safely be freed.\n\nOnly look for now. Ask me before you delete, move or change anything.\n"
 
-const NOTES: str = "## How to read this\n\n- Sizes in a list never overlap. A folder's size leaves out any subfolder that has its own line.\n- Changes under 10 MB and folders under 1 GB are counted in the folder above them.\n- A file with several hard links is counted once, in the first folder found. Sparse, compressed and cloud-only files count as the space they really take.\n- 1 GB here is 1024 MB, like in Explorer.\n- The scan files are text with every folder on a line of its own: bytes directly in it, number of files directly in it, state (0 read, 1 partly read, 2 not readable), and path from the top of the drive, separated by tabs.\n- In WSL, `C:\\` is `/mnt/c/`.\n"
+const NOTES: str = "## How to read this\n\n- Changes never overlap. A folder's change leaves out any subfolder that has its own line, and changes under 10 MB are counted in the folder above them.\n- In the biggest folders, a size is everything inside that folder, so it includes the folders indented under it. Folders under 1 GB are not listed.\n- A file with several hard links is counted once, in the first folder found. Sparse, compressed and cloud-only files count as the space they really take.\n- 1 GB here is 1024 MB, like in Explorer.\n- The scan files are text with every folder on a line of its own: bytes directly in it, number of files directly in it, state (0 read, 1 partly read, 2 not readable), and path from the top of the drive, separated by tabs.\n- In WSL, `C:\\` is `/mnt/c/`.\n"
 
 /// Whether a drive on screen has a scan to tell about.
 pub fn App.can_copy(a: App) -> bool {
@@ -22,6 +22,10 @@ pub fn App.brief(a: App) -> str {
     let out = "# What is using my disk space\n\n$ASK\n"
     for i in 0..a.drives.len() {
         if a.shows(i) { add_drive(mut out, a.drives[i]) }
+    }
+    if a.view == 1 && a.inside != "" && a.picked is .Some(i) {
+        let s = Spot { drive: i, node: a.at, part: .Folder }
+        out.push("I am looking at `${a.path_of(s)}`, which holds ${diskdiff.show_size(a.size_at(s))}.\n\n")
     }
     out.push(NOTES)
     out
@@ -55,9 +59,10 @@ fn add_drive(mut out: str, d: Drive) {
     }
 
     out.push("\n### Biggest folders\n\n")
-    if r.big.len() == 0 { out.push("None of 1 GB or more.\n") }
-    for i in 0..listed(r.big.len()) { out.push("- ${diskdiff.show_size(r.big[i].bytes.to_u64())} `${d.root}${r.big[i].path}`\n") }
-    add_rest(mut out, r.big.len())
+    let (big, count) = biggest(r.sizes)
+    if big.len() == 0 { out.push("None of 1 GB or more.\n") }
+    for k in big { add_big(mut out, d, k) }
+    add_rest(mut out, count)
 
     if r.locked.len() > 0 {
         out.push("\n### Folders that could not be fully read\n\n")
@@ -65,6 +70,42 @@ fn add_drive(mut out: str, d: Drive) {
         add_rest(mut out, r.locked.len())
     }
     out.push("\n")
+}
+
+/// Folders smaller than this are left out of the copied list.
+const MIN_LISTED: u64 = 1024 * diskdiff.MB
+
+/// The biggest folders of a tree in reading order, each right after the one it is in, and how many
+/// there are before the list is cut short.
+fn biggest(t: diskdiff.Tree) -> (Vec<u64>, u64) {
+    let found: Vec<u64> = []
+    for k in 1..t.nodes.len() {
+        if diskdiff.size_of(t.nodes[k].bytes) >= MIN_LISTED { found.push(k) }
+    }
+    // A folder is never smaller than one inside it, so cutting the list short leaves none without its parent.
+    found.sort_by({ a, b => if t.nodes[a].bytes == t.nodes[b].bytes { a.cmp(b) } else { t.nodes[b].bytes.cmp(t.nodes[a].bytes) } })
+    let count = found.len()
+    found.truncate(MAX_LISTED)
+    let out: Vec<u64> = []
+    if t.nodes.len() > 0 { add_inside(t, 0, found, mut out) }
+    (out, count)
+}
+
+fn add_inside(t: diskdiff.Tree, node: u64, found: Vec<u64>, mut out: Vec<u64>) {
+    for kid in t.nodes[node].kids {
+        if !found.contains(kid) { continue }
+        out.push(kid)
+        add_inside(t, kid, found, mut out)
+    }
+}
+
+fn add_big(mut out: str, d: Drive, k: u64) {
+    let b = d.report.sizes.nodes[k]
+    for i in 0..b.path.len() {
+        let c = b.path.byte(i)
+        if c == '\\' || c == '/' { out.push("  ") }
+    }
+    out.push("- ${diskdiff.show_size(diskdiff.size_of(b.bytes))} `${d.root}${b.path}`\n")
 }
 
 fn listed(count: u64) -> u64 { if count < MAX_LISTED { count } else { MAX_LISTED } }

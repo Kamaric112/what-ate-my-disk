@@ -1,7 +1,7 @@
 /// The window: every drive, what changed on it, and its biggest folders.
 Package {
     name: "diskwindow"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "diskwindow.main"
     windows: Windows { icon: "assets/icon.ico", product: "What ate my disk?", description: "What ate my disk?" }
     deps: [

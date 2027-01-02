@@ -147,12 +147,48 @@ test "a hard-linked file is counted once" {
     }
 }
 
-test "the biggest folders add up without overlapping" {
+test "a folder counts everything inside it" {
     let s = Scan { nodes: [node("", 1), node("a", 5), node("b", 2), node("a\\big", 90), node("a\\tiny", 4), node("b\\c", 3)] }
-    let rows = biggest(s, 9)
-    assert rows.len() == 2
-    assert rows[0].path == "a\\big" && rows[0].bytes == 90
-    assert rows[1].path == "a" && rows[1].bytes == 9
+    let t = tree_of(s, 5)
+    assert t.nodes.len() == 4
+    assert t.nodes[0].bytes == 105 && t.nodes[0].own == 1
+    let a = t.nodes[t.nodes[0].kids[0]]
+    assert a.path == "a" && a.bytes == 99 && a.own == 5 && a.small == 4 && a.small_count == 1
+    assert t.nodes[a.kids[0]].name == "big" && t.nodes[a.kids[0]].bytes == 90
+    let b = t.nodes[t.nodes[0].kids[1]]
+    assert b.path == "b" && b.bytes == 5 && b.kids.len() == 0 && b.small == 3
+}
+
+test "changes are grouped under the folders they are in" {
+    let before = Scan { nodes: [node("", 0), node("g", 0), node("g\\a", 10), node("g\\b", 500), node("x", 7)] }
+    let after = Scan { nodes: [node("", 0), node("g", 0), node("g\\a", 910), node("g\\b", 200), node("x", 8)] }
+    let t = tree_of_changes(diff(before, after, 100))
+    assert t.nodes[0].bytes == 601 && t.nodes[0].own == 1
+    assert t.nodes[0].kids.len() == 1
+    let g = t.nodes[t.nodes[0].kids[0]]
+    assert g.path == "g" && g.bytes == 600
+    assert t.nodes[g.kids[0]].name == "a" && t.nodes[g.kids[0]].bytes == 900
+    assert t.nodes[g.kids[1]].name == "b" && t.nodes[g.kids[1]].bytes == -300
+}
+
+/// Checks that each folder's total is exactly what it lists, and returns the whole tree's.
+fn adds_up(t: Tree) -> i64 {
+    for n in t.nodes {
+        let sum = n.own + n.small
+        for k in n.kids { sum += t.nodes[k].bytes }
+        assert sum == n.bytes
+    }
+    t.nodes[0].bytes
+}
+
+test "trees count every byte exactly once" (seed: u64, mut random: std.Tape) {
+    let before = random_scan(mut random)
+    let after = random_scan(mut random)
+    let want: i64 = 0
+    for n in after.nodes { want += n.own.to_i64() }
+    assert adds_up(tree_of(after, random.pick(400))) == want
+    let d = diff(before, after, random.pick(400))
+    assert adds_up(tree_of_changes(d)) == d.total
 }
 
 test "only the newest scans are kept" {

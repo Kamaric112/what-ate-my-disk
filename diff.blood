@@ -14,7 +14,7 @@ pub struct Diff { pub rows: Vec<Row>, pub small: i64, pub total: i64, pub skippe
 struct Pair { path: str, parent: u64, before: Option<u64>, after: Option<u64>, skip: bool }
 
 /// The folder holding `path`: everything before its last separator.
-fn parent_path(path: str) -> str {
+pub fn parent_path(path: str) -> str {
     let at = path.len()
     while at > 0 {
         at -= 1
@@ -84,30 +84,6 @@ pub fn diff(before: Scan, after: Scan, min: u64) -> Diff {
         }
     }
     out.rows.sort_by({ a, b => size_of(b.bytes).cmp(size_of(a.bytes)) })
-    out
-}
-
-/// The heaviest folders of one scan. A folder whose files take less than `min` passes them up to its
-/// parent, so no byte is listed twice.
-pub fn biggest(s: Scan, min: u64) -> Vec<Row> {
-    let at: Map<str, u64> = Map.new()
-    let parents: Vec<u64> = []
-    let own: Vec<u64> = []
-    for i in 0..s.nodes.len() {
-        parents.push(at.lookup(parent_path(s.nodes[i].path)) ?? 0)
-        at.insert(s.nodes[i].path.clone(), i)
-        own.push(s.nodes[i].own)
-    }
-    let out: Vec<Row> = []
-    for back in 0..own.len() {
-        let k = own.len() - 1 - back
-        if own[k] >= min {
-            out.push(Row { path: s.nodes[k].path.clone(), bytes: own[k].to_i64(), change: .Grew })
-        } else if k > 0 {
-            own[parents[k]] += own[k]
-        }
-    }
-    out.sort_by({ a, b => b.bytes.cmp(a.bytes) })
     out
 }
 
